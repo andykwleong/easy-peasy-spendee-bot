@@ -7,6 +7,7 @@ import unittest
 from datetime import date
 from datetime import datetime
 from decimal import Decimal
+from decimal import ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
 from getrichbot.cards import build_card_summary
@@ -15,6 +16,7 @@ from getrichbot.dashboard_http import DashboardApp
 from getrichbot.dashboard_http import DashboardContext
 from getrichbot.categories import configure_category_config
 from getrichbot.email_mail import INCOME_MISC
+from getrichbot.email_mail import REASON_FX_UNAVAILABLE
 from getrichbot.email_mail import REASON_LOGGED
 from getrichbot.email_mail import REASON_NO_CARD
 from getrichbot.email_mail import REASON_NO_CARD_MATCH
@@ -30,7 +32,9 @@ from getrichbot.row_edits import record_for_message_id
 from getrichbot.sheets import expense_message_column
 from getrichbot.shop_category import categorize_email_shop
 from getrichbot.shop_category import shop_choice_state_key
+from getrichbot.fx import clear_rate_cache
 from getrichbot.gmail_watch import BACKLOG_KEY
+from getrichbot.gmail_watch import FX_HOLD_KEY
 from getrichbot.gmail_watch import HISTORY_KEY
 from getrichbot.gmail_watch import BotEmailContext
 from getrichbot.gmail_watch import EmailService
@@ -196,7 +200,13 @@ def service_for(config, categories: tuple[str, ...] = ("Food", "Groceries", INCO
     return service, mailbox, state, writer
 
 
-def decide(subject: str, body: str, config, categories: tuple[str, ...] = ("Food", "Groceries", INCOME_MISC)):
+def decide(
+    subject: str,
+    body: str,
+    config,
+    categories: tuple[str, ...] = ("Food", "Groceries", INCOME_MISC),
+    fx_fetch=None,
+):
     return decide_mail(
         subject,
         body,
@@ -207,6 +217,7 @@ def decide(subject: str, body: str, config, categories: tuple[str, ...] = ("Food
         channels_for=config.channel_options_for,
         category_for=lambda shop, logged_by, body="": category_from_keywords(shop, logged_by, "Me", "My wife"),
         today=TODAY,
+        fx_fetch=fx_fetch,
     )
 
 
@@ -1610,6 +1621,189 @@ class EmailMailTests(unittest.TestCase):
         self.assertEqual(missing_category.action, "ask")
         self.assertIn("Income - misc", missing_category.text)
         self.assertEqual(missing_category.category, "")
+
+
+FIXTURE_A = """Dear Valued Customer,
+
+We would like to inform you that there is a charge made on your Citi Rewards Card:
+
+Account number: XXXX-XXXX-XXXX-1111
+Transaction date: 27/11/26
+Transaction time: 23:20:48
+Transaction amount: MYR427.95
+Transaction details : GAIAS PREMIER SDN. BHD BATU PAHAT MYS
+
+If you did not make this request, please call our hotline immediately.
+
+Thank you for banking with Citi.
+"""
+
+FIXTURE_B = """Dear Customer
+
+Please note there was a transaction made on your HSBC credit card.
+
+Card Number
+
+XXXX-XXXX-XXXX-2222
+
+Transaction Date
+
+14/NOV/2026
+
+Transaction Time
+
+15:23:14
+
+Transaction Amount
+
+THB3220.00
+
+Description
+
+BEAM*inguskin
+"""
+
+
+def fx_cards():
+    return parse_payment_config(
+        [
+            ["Payment Method", "Owner", "Type", "Cycle Type", "Cycle Start Day", "Active", "Last 4"],
+            ["Citi Rewards", "Me", "Credit Card", "Calendar", "1", "TRUE", "1111"],
+            ["HSBC Visa", "Me", "Credit Card", "Calendar", "1", "TRUE", "2222"],
+        ],
+        [["Payment Method", "Owner", "Category", "Payment Channel", "Limit Amount", "Active"]],
+    )
+
+
+def _estimate(amount: str, rate: str) -> Decimal:
+    value = Decimal(amount) * Decimal(rate) * Decimal("1.0325")
+    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _rates(url: str) -> str:
+    if "/myr/" in url and "date=2026-11-27" in url:
+        return '{"date":"2026-11-27","base":"MYR","quote":"SGD","rate":0.31325}'
+    if "/thb/" in url and "date=2026-11-14" in url:
+        return '{"date":"2026-11-14","base":"THB","quote":"SGD","rate":0.037996}'
+    raise AssertionError(url)
+
+
+def _fx_down(_url: str) -> str:
+    raise RuntimeError("offline")
+
+
+class ForeignEmailTests(unittest.TestCase):
+    def setUp(self):
+        clear_rate_cache()
+
+    def test_fixture_a_logs_myr_as_an_sgd_estimate(self):
+        calls = []
+
+        def fetch(url):
+            calls.append(url)
+            return _rates(url)
+
+        decision = decide("Card charge", FIXTURE_A, fx_cards(), fx_fetch=fetch)
+        self.assertEqual(decision.action, "log", decision.text)
+        self.assertEqual(decision.amount, Decimal("138.41"))
+        self.assertEqual(decision.amount, _estimate("427.95", "0.31325"))
+        self.assertEqual(decision.last4, "1111")
+        self.assertEqual(decision.expense_date, date(2026, 11, 27))
+        self.assertEqual(decision.shop, "GAIAS PREMIER SDN. BHD BATU PAHAT MYS")
+        self.assertEqual(decision.payment_method, "Citi Rewards")
+        self.assertIn("MYR 427.95 at 0.31325 + 3.25% fee (estimate)", decision.fx_note)
+        self.assertEqual(calls, ["https://api.frankfurter.dev/v2/rate/myr/sgd?date=2026-11-27"])
+        row = build_expense_row(decision, chat_id=-100, now=datetime(2026, 11, 27, 23, 20, tzinfo=SINGAPORE))
+        self.assertEqual(row.amount, Decimal("138.41"))
+        self.assertIn(decision.fx_note, row.description)
+        self.assertIn(decision.fx_note, row.raw_input)
+        self.assertIn(decision.fx_note, email_logged_text(row))
+
+    def test_fixture_b_logs_thb_as_an_sgd_estimate(self):
+        decision = decide("Card charge", FIXTURE_B, fx_cards(), fx_fetch=_rates)
+        self.assertEqual(decision.action, "log", decision.text)
+        self.assertEqual(decision.amount, Decimal("126.32"))
+        self.assertEqual(decision.amount, _estimate("3220.00", "0.037996"))
+        self.assertEqual(decision.last4, "2222")
+        self.assertEqual(decision.expense_date, date(2026, 11, 14))
+        self.assertEqual(decision.shop, "BEAM*inguskin")
+        self.assertEqual(decision.payment_method, "HSBC Visa")
+        self.assertIn("THB 3220.00 at 0.037996 + 3.25% fee (estimate)", decision.fx_note)
+
+    def test_fixtures_log_as_sgd_when_the_amount_is_already_sgd(self):
+        def fetch(url):
+            raise AssertionError(url)
+
+        myr = decide("Card charge", FIXTURE_A.replace("MYR427.95", "SGD427.95"), fx_cards(), fx_fetch=fetch)
+        thb = decide("Card charge", FIXTURE_B.replace("THB3220.00", "SGD3220.00"), fx_cards(), fx_fetch=fetch)
+        self.assertEqual(myr.action, "log")
+        self.assertEqual(myr.amount, Decimal("427.95"))
+        self.assertEqual(myr.fx_note, "")
+        self.assertEqual(thb.action, "log")
+        self.assertEqual(thb.amount, Decimal("3220.00"))
+        self.assertEqual(thb.fx_note, "")
+
+    def test_us_dollar_email_is_not_read_as_sgd(self):
+        body = "\n".join(
+            (
+                "Transaction date: 27/11/26",
+                "Transaction amount: US$20.00",
+                "Account number: XXXX-XXXX-XXXX-1111",
+                "Transaction details: SAMPLE SHOP",
+            )
+        )
+
+        def fetch(url):
+            self.assertIn("/usd/", url)
+            self.assertIn("date=2026-11-27", url)
+            return '{"date":"2026-11-27","base":"USD","quote":"SGD","rate":1.29}'
+
+        decision = decide("Card charge", body, fx_cards(), fx_fetch=fetch)
+        self.assertEqual(decision.action, "log")
+        self.assertEqual(decision.amount, _estimate("20.00", "1.29"))
+        self.assertNotEqual(decision.amount, Decimal("20.00"))
+        self.assertIn("USD 20.00", decision.fx_note)
+
+    def test_fixtures_ask_once_when_the_rate_is_down(self):
+        for body, currency, amount, shop in (
+            (FIXTURE_A, "MYR", "427.95", "GAIAS PREMIER SDN. BHD BATU PAHAT MYS"),
+            (FIXTURE_B, "THB", "3220.00", "BEAM*inguskin"),
+        ):
+            clear_rate_cache()
+            service, mailbox, state, writer = service_for(fx_cards())
+            service.fx_fetch = _fx_down
+            evals = []
+            service.eval_log = evals.append
+            mailbox.messages["m1"] = ("Card charge", body, ("person-a@example.com",))
+            notes = service._consume("m1")
+            self.assertEqual(writer.rows, [])
+            self.assertEqual(len(notes), 1)
+            self.assertIn(f"{currency} {amount}", notes[0])
+            self.assertIn(shop, notes[0])
+            self.assertIn("Reply with the SGD amount, for example: 26.70", notes[0])
+            self.assertEqual(evals[0][5], REASON_FX_UNAVAILABLE)
+            stored = state.values[FX_HOLD_KEY]
+            self.assertNotIn("Dear", stored)
+            self.assertNotIn("XXXX", stored)
+
+    def test_reply_with_an_sgd_amount_logs_the_held_purchase(self):
+        service, mailbox, state, writer = service_for(fx_cards())
+        service.fx_fetch = _fx_down
+        mailbox.messages["m1"] = ("Card charge", FIXTURE_A, ("person-a@example.com",))
+        service._consume("m1")
+        service.complete_fx_reply("26.70")
+        self.assertEqual(len(writer.rows), 1)
+        row = writer.rows[0]
+        self.assertEqual(row.amount, Decimal("26.70"))
+        self.assertEqual(row.payment_method, "Citi Rewards")
+        self.assertIn("MYR 427.95 entered as SGD 26.70 (estimate)", row.description)
+        self.assertEqual(state.values[FX_HOLD_KEY], "")
+
+    def test_us_dollar_refund_is_not_logged_as_that_many_sgd(self):
+        body = "A refund of US$18.50 was credited on 05/10/2026 for the card ending 1111.\n"
+        decision = decide(REFUND_SUBJECT, body, fx_cards())
+        self.assertNotEqual(decision.action, "log")
+        self.assertNotEqual(decision.amount, Decimal("18.50"))
 
 
 if __name__ == "__main__":

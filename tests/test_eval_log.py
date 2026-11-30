@@ -17,6 +17,9 @@ from getrichbot.email_mail import REASON_NOT_FOUND
 from getrichbot.email_mail import REASON_REVERSAL
 from getrichbot.email_mail import REASON_REVERSAL_MISSING
 from getrichbot.email_mail import REASON_SALARY
+from getrichbot.email_mail import REASON_FX_UNAVAILABLE
+from getrichbot.email_mail import REASON_FX_UNKNOWN
+from getrichbot.email_mail import REASON_FX_YEN
 from getrichbot.email_mail import REASON_STATEMENT
 from getrichbot.email_mail import decide_mail
 from getrichbot.eval_log import category_after_choice
@@ -49,6 +52,10 @@ from test_email_mail import Context
 from test_email_mail import config_with
 from test_email_mail import decide
 from test_email_mail import service_for
+
+
+def _fx_down(_url: str) -> str:
+    raise RuntimeError("offline")
 
 
 class DecideMailReasonTests(unittest.TestCase):
@@ -84,6 +91,43 @@ class DecideMailReasonTests(unittest.TestCase):
             ).reason: REASON_REVERSAL,
             decide(REFUND_SUBJECT, REFUND_BODY, config, categories=("Food",)).reason: REASON_NO_INCOME_MISC,
             decide(PURCHASE_SUBJECT, FOODPANDA_BODY, config_with()).reason: REASON_LOGGED,
+            decide(
+                "Card transaction",
+                "\n".join(
+                    (
+                        "Transaction date: 27/11/26",
+                        "Transaction amount: XYZ10.00",
+                        "Account number: XXXX-XXXX-XXXX-1111",
+                        "Transaction details: SAMPLE SHOP",
+                    )
+                ),
+                config,
+            ).reason: REASON_FX_UNKNOWN,
+            decide(
+                "Card transaction",
+                "\n".join(
+                    (
+                        "Transaction date: 27/11/26",
+                        "Transaction amount: USD10.00",
+                        "Account number: XXXX-XXXX-XXXX-1111",
+                        "Transaction details: SAMPLE SHOP",
+                    )
+                ),
+                config,
+                fx_fetch=_fx_down,
+            ).reason: REASON_FX_UNAVAILABLE,
+            decide(
+                "Card transaction",
+                "\n".join(
+                    (
+                        "Transaction date: 27/11/26",
+                        "Transaction amount: ¥1200",
+                        "Account number: XXXX-XXXX-XXXX-1111",
+                        "Transaction details: SAMPLE SHOP",
+                    )
+                ),
+                config,
+            ).reason: REASON_FX_YEN,
         }
         self.assertEqual(set(found), set(DECIDE_MAIL_REASONS))
         logged = decide(PURCHASE_SUBJECT, FOODPANDA_BODY, config_with())

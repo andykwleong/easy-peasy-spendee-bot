@@ -21,6 +21,9 @@ class ExpenseDraft:
     confidence: float
     expense_date: date | None = None
     needs_date_confirmation: bool = False
+    currency: str = "SGD"
+    money_problem: str = ""
+    money_token: str = ""
 
 
 @dataclass(frozen=True)

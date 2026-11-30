@@ -8,10 +8,15 @@ from datetime import date
 from datetime import datetime
 from datetime import time
 from decimal import Decimal
-from decimal import InvalidOperation
 from zoneinfo import ZoneInfo
 
 from getrichbot.cards import PaymentMethod
+from getrichbot.fx import MoneyHit
+from getrichbot.fx import RateUnavailable
+from getrichbot.fx import UnknownCurrency
+from getrichbot.fx import estimate_sgd
+from getrichbot.fx import estimate_sentence
+from getrichbot.fx import read_money
 from getrichbot.models import PAYNOW_METHOD
 from getrichbot.models import ExpenseRow
 from getrichbot.parser import resolve_transaction_date
@@ -41,6 +46,9 @@ REASON_NO_INCOME_MISC = "no_income_misc"
 REASON_DUPLICATE = "duplicate"
 REASON_SHEET_UNREADABLE = "sheet_unreadable"
 REASON_NOT_WRITTEN = "not_written"
+REASON_FX_UNAVAILABLE = "fx_unavailable"
+REASON_FX_UNKNOWN = "fx_unknown"
+REASON_FX_YEN = "fx_yen"
 DECIDE_MAIL_REASONS = (
     REASON_LOGGED,
     REASON_NO_AMOUNT,
@@ -51,17 +59,17 @@ DECIDE_MAIL_REASONS = (
     REASON_STATEMENT,
     REASON_REVERSAL,
     REASON_NO_INCOME_MISC,
+    REASON_FX_UNAVAILABLE,
+    REASON_FX_UNKNOWN,
+    REASON_FX_YEN,
 )
+YEN_QUESTION = "Is that JPY or CNY?"
 
 PURCHASE_SUBJECT = "uob - transaction alert"
 REFUND_SUBJECT = "your transaction has been refunded"
 STATEMENT_SUBJECT = "your estatement/eadvice is ready for viewing"
 PAYNOW_SUBJECT = "uob-paynow transfer received"
 
-_AMOUNT_RE = re.compile(
-    r"(?:SGD|S\$|\$)\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)",
-    re.IGNORECASE,
-)
 _LAST4_RE = re.compile(
     r"(?:card\s+ending|last\s*4(?:\s*digits)?|(?<![A-Za-z])(?<!mobile\s)ending)\s*[:\-]?\s*(\d{4})\b",
     re.IGNORECASE,
@@ -148,6 +156,10 @@ class EmailDecision:
     shop_choices: tuple[str, ...] = ()
     reason: str = ""
     category_source: str = ""
+    fx_note: str = ""
+    fx_hold: str = ""
+    original_amount: Decimal | None = None
+    original_currency: str = ""
 
 
 def decide_mail(
@@ -164,6 +176,7 @@ def decide_mail(
     remember_category=None,
     expense_records=None,
     stop_keyword=None,
+    fx_fetch=None,
 ) -> EmailDecision:
     kind = classify_kind(subject, body)
     if kind == "statement":
@@ -171,7 +184,7 @@ def decide_mail(
     if kind in {"refund", "paynow", "dividend", "interest"}:
         return _income_decision(kind, body, addresses, forwarders, categories, today)
     if _REVERSAL_RE.search(body or ""):
-        return _reversal_decision(body, today)
+        return _reversal_decision(body, today, fx_fetch=fx_fetch)
     purchase = _purchase_decision(
         body,
         addresses,
@@ -184,6 +197,7 @@ def decide_mail(
         remember_category=remember_category,
         expense_records=expense_records,
         stop_keyword=stop_keyword,
+        fx_fetch=fx_fetch,
     )
     if purchase.action == "log":
         return purchase
@@ -259,11 +273,15 @@ def build_expense_row(decision: EmailDecision, *, chat_id: int | str, now: datet
     else:
         description = decision.description or decision.shop or decision.kind
     shop_label = decision.shop or description
+    raw_input = f"email: {shop_label}"[:180]
+    if decision.fx_note:
+        description = f"{description} - {decision.fx_note}" if description else decision.fx_note
+        raw_input = f"email: {shop_label} | {decision.fx_note}"[:180]
     return ExpenseRow(
         entry_id=_entry_id(),
         timestamp=timestamp,
         logged_by=decision.logged_by,
-        raw_input=f"email: {shop_label}"[:180],
+        raw_input=raw_input,
         amount=decision.amount or Decimal("0"),
         category=decision.category,
         description=description,
@@ -280,20 +298,33 @@ def build_expense_row(decision: EmailDecision, *, chat_id: int | str, now: datet
 
 def email_logged_text(row: ExpenseRow) -> str:
     when = row.timestamp.strftime("%-d %B %Y")
+    note = estimate_sentence(row.description)
     if row.transaction_type.lower() == "income":
         detail = f" - {row.description}" if row.description else ""
-        return f"Logged income ${row.amount:.2f} to {row.category} - {when}{detail} [{row.entry_id}]"
+        line = f"Logged income ${row.amount:.2f} to {row.category} - {when}{detail} [{row.entry_id}]"
+        return f"{line}\n{note}" if note else line
+    place = _place_without_estimate(row.description)
     channel = row.payment_channel or "All"
-    place = f" at {row.description}" if row.description else ""
     if not (row.category or "").strip():
-        return (
+        line = (
             f"Logged ${row.amount:.2f}{place} - {when} via {row.payment_method} ({channel}) [{row.entry_id}]\n"
             f"{_CATEGORY_MISSING_TEXT}"
         )
-    return (
-        f"Logged ${row.amount:.2f}{place} to {row.category} - "
-        f"{when} via {row.payment_method} ({channel}) [{row.entry_id}]"
-    )
+    else:
+        line = (
+            f"Logged ${row.amount:.2f}{place} to {row.category} - "
+            f"{when} via {row.payment_method} ({channel}) [{row.entry_id}]"
+        )
+    return f"{line}\n{note}" if note else line
+
+
+def _place_without_estimate(description: str) -> str:
+    shop = description or ""
+    note = estimate_sentence(shop)
+    if note:
+        shop = shop.replace(f" - {note}", "").replace(note, "")
+        shop = " ".join(shop.split())
+    return f" at {shop}" if shop else ""
 
 
 def mixed_shop_notice(text: str) -> str:
@@ -341,6 +372,7 @@ def _purchase_decision(
     remember_category=None,
     expense_records=None,
     stop_keyword=None,
+    fx_fetch=None,
 ) -> EmailDecision:
     clause = _first_purchase_clause(body)
     if clause is None:
@@ -351,7 +383,7 @@ def _purchase_decision(
         shop = clause.shop
         expense_date = clause.expense_date
         sentence = clause.sentence
-    amount = _chosen_amount(body, sentence)
+    hit = _one_purchase_hit(body, sentence)
     if _is_bank_account_payment(body):
         return _bank_account_decision(
             body,
@@ -360,13 +392,15 @@ def _purchase_decision(
             categories=categories,
             category_for=category_for,
             shop=shop,
-            amount=amount,
+            hit=hit,
             expense_date=expense_date,
             remember_category=remember_category,
             expense_records=expense_records,
             stop_keyword=stop_keyword,
+            fx_fetch=fx_fetch,
         )
     last4 = _chosen_last4(body, sentence)
+    amount = hit.amount if hit is not None else None
     missing = _missing_purchase_pieces(amount, expense_date, last4)
     if missing:
         if amount is None and not last4:
@@ -389,6 +423,27 @@ def _purchase_decision(
         )
     card = matches[0]
     logged_by = _logged_by(addresses, forwarders) or ""
+    try:
+        channels = tuple(channels_for(card.owner, card.name))
+    except Exception:
+        channels = ()
+    chosen = choose_channel(shop, channels)
+    channel = "" if chosen is None else chosen
+    blocked = _fx_block(
+        hit,
+        shop=shop,
+        last4=last4,
+        expense_date=expense_date,
+        logged_by=logged_by,
+        payment_method=card.name,
+        payment_owner=card.owner,
+        payment_channel=channel,
+        fetch=fx_fetch,
+        with_fee=True,
+    )
+    if blocked is not None:
+        return blocked
+    amount, note = _priced_amount(hit, expense_date, fx_fetch, with_fee=True)
     chosen_category = purchase_category(
         body,
         shop,
@@ -400,12 +455,6 @@ def _purchase_decision(
         stop_keyword,
     )
     category = chosen_category.category
-    try:
-        channels = tuple(channels_for(card.owner, card.name))
-    except Exception:
-        channels = ()
-    chosen = choose_channel(shop, channels)
-    channel = "" if chosen is None else chosen
     return EmailDecision(
         action="log",
         kind="purchase",
@@ -422,6 +471,9 @@ def _purchase_decision(
         shop_choices=chosen_category.choices,
         reason=REASON_LOGGED,
         category_source=chosen_category.source or "none",
+        fx_note=note,
+        original_amount=hit.amount if hit is not None else None,
+        original_currency=hit.currency if hit is not None and hit.kind == "money" else "",
     )
 
 
@@ -437,12 +489,14 @@ def _bank_account_decision(
     categories: tuple[str, ...],
     category_for,
     shop: str,
-    amount: Decimal | None,
+    hit: MoneyHit | None,
     expense_date: date | None,
     remember_category=None,
     expense_records=None,
     stop_keyword=None,
+    fx_fetch=None,
 ) -> EmailDecision:
+    amount = hit.amount if hit is not None else None
     missing = []
     if amount is None:
         missing.append("amount")
@@ -458,6 +512,21 @@ def _bank_account_decision(
             reason=_missing_reason(missing),
         )
     logged_by = _logged_by(addresses, forwarders) or ""
+    blocked = _fx_block(
+        hit,
+        shop=shop,
+        last4="",
+        expense_date=expense_date,
+        logged_by=logged_by,
+        payment_method=PAYNOW_METHOD,
+        payment_owner="",
+        payment_channel="",
+        fetch=fx_fetch,
+        with_fee=False,
+    )
+    if blocked is not None:
+        return blocked
+    amount, note = _priced_amount(hit, expense_date, fx_fetch, with_fee=False)
     chosen_category = purchase_category(
         body,
         shop,
@@ -481,10 +550,13 @@ def _bank_account_decision(
         shop_choices=chosen_category.choices,
         reason=REASON_LOGGED,
         category_source=chosen_category.source or "none",
+        fx_note=note,
+        original_amount=hit.amount if hit is not None else None,
+        original_currency=hit.currency if hit is not None and hit.kind == "money" else "",
     )
 
 
-def _reversal_decision(body: str, today: date) -> EmailDecision:
+def _reversal_decision(body: str, today: date, *, fx_fetch=None) -> EmailDecision:
     clause = _first_purchase_clause(body)
     if clause is None:
         shop = _labeled_shop(body) or _shop_after_card(body) or ""
@@ -492,15 +564,42 @@ def _reversal_decision(body: str, today: date) -> EmailDecision:
     else:
         shop = clause.shop
         sentence = clause.sentence
-    amount = _chosen_amount(body, sentence)
+    hit = _one_purchase_hit(body, sentence)
     last4 = _chosen_last4(body, sentence) or ""
+    expense_date = _mail_date(body, today)
+    if hit is not None and hit.kind == "money" and hit.currency != "SGD":
+        if expense_date is None:
+            return EmailDecision(
+                action="ask",
+                kind="reversal",
+                text=_missing_purchase_text(["date"]),
+                reason=REASON_NO_DATE,
+            )
+        try:
+            estimate = estimate_sgd(hit.amount, hit.currency, expense_date, fetch=fx_fetch, with_fee=True)
+        except (RateUnavailable, UnknownCurrency):
+            return EmailDecision(
+                action="ask",
+                kind="reversal",
+                shop=shop,
+                amount=hit.amount,
+                last4=last4,
+                expense_date=expense_date,
+                text=f"I could not get the {hit.currency} rate, so I have not removed the original charge.",
+                reason=REASON_FX_UNAVAILABLE,
+                original_amount=hit.amount,
+                original_currency=hit.currency,
+            )
+        amount = estimate.sgd
+    else:
+        amount = hit.amount if hit is not None and hit.kind == "money" else None
     return EmailDecision(
         action="reverse",
         kind="reversal",
         amount=amount,
         shop=shop,
         last4=last4,
-        expense_date=_mail_date(body, today),
+        expense_date=expense_date,
         reason=REASON_REVERSAL,
     )
 
@@ -571,22 +670,179 @@ class _PurchaseClause:
 
 
 def _one_amount(body: str) -> Decimal | None:
-    found = _amounts(body)
+    found: list[Decimal] = []
+    for hit in read_money(body or "", bare_numbers=False):
+        if hit.kind == "money" and hit.currency == "SGD" and hit.amount > 0 and hit.amount not in found:
+            found.append(hit.amount)
     if len(found) == 1:
         return found[0]
     return None
 
 
-def _amounts(body: str) -> list[Decimal]:
-    found: list[Decimal] = []
-    for raw in _AMOUNT_RE.findall(body or ""):
-        try:
-            amount = Decimal(raw.replace(",", ""))
-        except InvalidOperation:
+def _purchase_hits(text: str) -> list[MoneyHit]:
+    found: list[MoneyHit] = []
+    seen: set[tuple[str, str, Decimal, str]] = set()
+    for hit in read_money(text or "", bare_numbers=False):
+        if hit.kind == "rejected" or hit.amount <= 0:
             continue
-        if amount > 0 and amount not in found:
-            found.append(amount)
+        key = (hit.kind, hit.currency, hit.amount, hit.token)
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append(hit)
     return found
+
+
+def _one_purchase_hit(body: str, sentence: str | None) -> MoneyHit | None:
+    whole = _purchase_hits(body)
+    inside = _purchase_hits(sentence or "")
+    if len(whole) == 1:
+        return whole[0]
+    if len(whole) > 1 and len(inside) == 1:
+        return inside[0]
+    sgd = [hit for hit in whole if hit.kind == "money" and hit.currency == "SGD"]
+    foreign = [hit for hit in whole if not (hit.kind == "money" and hit.currency == "SGD")]
+    if len(sgd) == 1 and foreign:
+        return sgd[0]
+    return None
+
+
+def _priced_amount(hit: MoneyHit | None, when: date | None, fetch, *, with_fee: bool) -> tuple[Decimal, str]:
+    if hit is None or hit.kind != "money":
+        return Decimal("0"), ""
+    if hit.currency == "SGD" or when is None:
+        return hit.amount, ""
+    estimate = estimate_sgd(hit.amount, hit.currency, when, fetch=fetch, with_fee=with_fee)
+    return estimate.amount, estimate.note
+
+
+def _fx_block(
+    hit: MoneyHit | None,
+    *,
+    shop: str,
+    last4: str,
+    expense_date: date | None,
+    logged_by: str,
+    payment_method: str,
+    payment_owner: str,
+    payment_channel: str,
+    fetch,
+    with_fee: bool,
+) -> EmailDecision | None:
+    if hit is None or expense_date is None:
+        return None
+    if hit.kind == "yen":
+        return _fx_ask(
+            hit,
+            shop=shop,
+            last4=last4,
+            expense_date=expense_date,
+            logged_by=logged_by,
+            payment_method=payment_method,
+            payment_owner=payment_owner,
+            payment_channel=payment_channel,
+            text=YEN_QUESTION,
+            reason=REASON_FX_YEN,
+            hold="yen",
+        )
+    if hit.kind == "unknown":
+        return _fx_ask(
+            hit,
+            shop=shop,
+            last4=last4,
+            expense_date=expense_date,
+            logged_by=logged_by,
+            payment_method=payment_method,
+            payment_owner=payment_owner,
+            payment_channel=payment_channel,
+            text=f"I do not know the currency {hit.token}. Nothing was logged.",
+            reason=REASON_FX_UNKNOWN,
+            hold="",
+        )
+    if hit.kind != "money" or hit.currency == "SGD":
+        return None
+    try:
+        estimate_sgd(hit.amount, hit.currency, expense_date, fetch=fetch, with_fee=with_fee)
+    except UnknownCurrency:
+        return _fx_ask(
+            hit,
+            shop=shop,
+            last4=last4,
+            expense_date=expense_date,
+            logged_by=logged_by,
+            payment_method=payment_method,
+            payment_owner=payment_owner,
+            payment_channel=payment_channel,
+            text=f"I do not know the currency {hit.currency}. Nothing was logged.",
+            reason=REASON_FX_UNKNOWN,
+            hold="",
+        )
+    except RateUnavailable as exc:
+        if exc.currency == "fee":
+            return _fx_ask(
+                hit,
+                shop=shop,
+                last4=last4,
+                expense_date=expense_date,
+                logged_by=logged_by,
+                payment_method=payment_method,
+                payment_owner=payment_owner,
+                payment_channel=payment_channel,
+                text="The exchange fee setting is not a number. Nothing was logged.",
+                reason=REASON_FX_UNAVAILABLE,
+                hold="",
+            )
+        place = shop or "that shop"
+        return _fx_ask(
+            hit,
+            shop=shop,
+            last4=last4,
+            expense_date=expense_date,
+            logged_by=logged_by,
+            payment_method=payment_method,
+            payment_owner=payment_owner,
+            payment_channel=payment_channel,
+            text=(
+                f"I saw a {hit.currency} {hit.amount:.2f} purchase at {place} but could not get the exchange rate. "
+                "Reply with the SGD amount, for example: 26.70"
+            ),
+            reason=REASON_FX_UNAVAILABLE,
+            hold="rate",
+        )
+    return None
+
+
+def _fx_ask(
+    hit: MoneyHit,
+    *,
+    shop: str,
+    last4: str,
+    expense_date: date,
+    logged_by: str,
+    payment_method: str,
+    payment_owner: str,
+    payment_channel: str,
+    text: str,
+    reason: str,
+    hold: str,
+) -> EmailDecision:
+    return EmailDecision(
+        action="ask",
+        kind="purchase",
+        text=text,
+        amount=hit.amount,
+        shop=shop,
+        last4=last4,
+        expense_date=expense_date,
+        logged_by=logged_by,
+        payment_method=payment_method,
+        payment_owner=payment_owner,
+        payment_channel=payment_channel,
+        reason=reason,
+        fx_hold=hold,
+        original_amount=hit.amount,
+        original_currency=hit.currency,
+    )
 
 
 def _account_ending_spans(body: str) -> tuple[tuple[int, int], ...]:
@@ -608,10 +864,6 @@ def _last4s(body: str) -> tuple[str, ...]:
             if value not in found:
                 found.append(value)
     return tuple(found)
-
-
-def _chosen_amount(body: str, sentence: str | None) -> Decimal | None:
-    return _chosen_value(_amounts(body), _amounts(sentence or ""))
 
 
 def _chosen_last4(body: str, sentence: str | None) -> str | None:

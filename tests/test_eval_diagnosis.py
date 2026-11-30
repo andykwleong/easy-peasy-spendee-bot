@@ -7,10 +7,16 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 from getrichbot.cards import PaymentMethod
+from getrichbot.email_mail import REASON_DUPLICATE
 from getrichbot.email_mail import REASON_NO_AMOUNT
 from getrichbot.email_mail import REASON_NO_CARD
 from getrichbot.email_mail import REASON_NO_CARD_MATCH
 from getrichbot.email_mail import REASON_NO_DATE
+from getrichbot.email_mail import REASON_NOT_FOUND
+from getrichbot.email_mail import REASON_REVERSAL
+from getrichbot.email_mail import REASON_SALARY
+from getrichbot.email_mail import REASON_STATEMENT
+from getrichbot.fx import clear_rate_cache
 from getrichbot.email_mail import email_logged_text
 from getrichbot.eval_diagnosis import CODE_FIXES
 from getrichbot.eval_diagnosis import MAIL_GONE
@@ -25,9 +31,13 @@ from getrichbot.shop_category import category_from_keywords
 from test_dashboard_http import app_for
 from test_dashboard_http import body_json
 from test_dashboard_http import sign_webapp
+from test_email_mail import FIXTURE_A
 from test_email_mail import FOODPANDA_BODY
 from test_email_mail import PURCHASE_SUBJECT
+from test_email_mail import STATEMENT_SUBJECT
+from test_email_mail import _rates
 from test_email_mail import config_with
+from test_email_mail import fx_cards
 from test_email_mail import service_for
 
 TODAY = date(2026, 11, 30)
@@ -50,7 +60,18 @@ def _read(**overrides) -> dict:
     return values
 
 
-def _diagnose(mail: str, read: dict, methods=None, categories=("Food", "Income - misc"), reason=REASON_NO_AMOUNT):
+def _offline(_url: str) -> str:
+    raise RuntimeError("offline")
+
+
+def _diagnose(
+    mail: str,
+    read: dict,
+    methods=None,
+    categories=("Food", "Income - misc"),
+    reason=REASON_NO_AMOUNT,
+    fx_fetch=_offline,
+):
     config = config_with()
     calls = []
 
@@ -72,6 +93,7 @@ def _diagnose(mail: str, read: dict, methods=None, categories=("Food", "Income -
         category_for=lambda shop, logged_by, body="": category_from_keywords(shop, logged_by, "Me", "My wife"),
         today=TODAY,
         ask_model=ask,
+        fx_fetch=fx_fetch,
     )
     return outcome, calls
 
@@ -163,6 +185,53 @@ class CheckTests(unittest.TestCase):
         self.assertNotIn("(estimate)", diagnosis.what_i_will_do)
         self.assertEqual(diagnosis.prompt_reason, "")
 
+    def test_a_currency_glued_to_the_amount_is_not_read_as_singapore_dollars(self):
+        samples = (
+            ("MYR427.95 at STARBUCKS card ending 1234", "MYR", "427.95"),
+            ("THB3220.00 at STARBUCKS card ending 1234", "THB", "3220.00"),
+        )
+        for mail, code, amount in samples:
+            outcome, calls = _diagnose(mail, _read(amount=amount, currency="", expense_date=""))
+            diagnosis = outcome.diagnosis
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(diagnosis.proposal.currency, code)
+            self.assertNotEqual(diagnosis.proposal.sgd_amount, amount)
+            self.assertNotIn(f"S${amount}", diagnosis.what_i_will_do)
+            self.assertFalse(diagnosis.approve)
+
+    def test_the_model_saying_sgd_does_not_override_a_foreign_code_in_the_mail(self):
+        outcome, _calls = _diagnose(
+            "MYR427.95 at STARBUCKS card ending 1234",
+            _read(amount="427.95", currency="SGD", expense_date=""),
+        )
+        self.assertEqual(outcome.diagnosis.proposal.currency, "MYR")
+        self.assertNotEqual(outcome.diagnosis.proposal.sgd_amount, "427.95")
+        self.assertFalse(outcome.diagnosis.approve)
+
+    def test_citi_myr_fixture_proposes_the_stubbed_singapore_dollar_estimate(self):
+        clear_rate_cache()
+        fetched = []
+
+        def fetch(url):
+            fetched.append(url)
+            return _rates(url)
+
+        outcome, calls = _diagnose(
+            FIXTURE_A,
+            _read(amount="1.00"),
+            methods=fx_cards().payment_methods,
+            fx_fetch=fetch,
+        )
+        diagnosis = outcome.diagnosis
+        self.assertEqual(calls, [])
+        self.assertTrue(diagnosis.approve)
+        self.assertEqual(diagnosis.proposal.sgd_amount, "138.41")
+        self.assertEqual(diagnosis.proposal.currency, "MYR")
+        self.assertIn("S$138.41", diagnosis.what_i_will_do)
+        self.assertIn("GAIAS PREMIER SDN. BHD BATU PAHAT MYS", diagnosis.what_i_will_do)
+        self.assertTrue(fetched)
+        self.assertIn("date=2026-11-27", fetched[0])
+
 
 class PromptTests(unittest.TestCase):
     def test_each_reason_code_names_its_file_and_hides_the_card_and_email(self):
@@ -240,6 +309,56 @@ class ApprovalTests(unittest.TestCase):
         self.assertEqual(len(service._queued_notices), 1)
         self.assertIn("Logged", service._queued_notices[0])
         self.assertEqual(len(marks), 2)
+
+    def test_approve_stops_when_the_writer_finds_a_duplicate(self):
+        service, _mailbox, state, _writer = self._ready()
+
+        def duplicate_writer(_row):
+            return WriteOutcome(logged=False, text="Possible duplicate found:\n\nSample")
+
+        service.writer = duplicate_writer
+        result = service.approve_diagnosis("mail-1")
+        self.assertFalse(result.ok)
+        self.assertIn("duplicate", result.message.casefold())
+        stored = json.loads(state.values[diagnosis_key("mail-1")])
+        self.assertEqual(stored["status"], "proposed")
+        self.assertEqual(service._queued_notices, [])
+
+    def test_a_statement_never_shows_approve(self):
+        service, mailbox, state, writer = service_for(config_with())
+        service.diagnosis_enabled = True
+        calls = []
+
+        def ask(text, categories):
+            calls.append(text)
+            raise AssertionError("model")
+
+        service.ask_model = ask
+        mailbox.messages["mail-1"] = (STATEMENT_SUBJECT, "Statement total SGD 900.00", ("person-a@example.com",))
+        service.eval_rows = lambda: [[
+            "2026-11-21",
+            "mail-1",
+            "Bank",
+            "Statement",
+            "fail",
+            REASON_STATEMENT,
+            "",
+            "",
+            "",
+            "",
+        ]]
+        opened = service.open_unlogged("mail-1")
+        self.assertTrue(opened["ok"])
+        self.assertFalse(opened["diagnosis"]["approve"])
+        self.assertEqual(calls, [])
+        self.assertNotIn(diagnosis_key("mail-1"), state.values)
+        self.assertEqual(writer.rows, [])
+
+    def test_skipped_mails_do_not_call_the_model(self):
+        for reason in (REASON_STATEMENT, REASON_SALARY, REASON_REVERSAL, REASON_DUPLICATE, REASON_NOT_FOUND):
+            outcome, calls = _diagnose("SGD 18.50 on 21 Nov 2026 card ending 1234", _read(), reason=reason)
+            self.assertEqual(calls, [], reason)
+            self.assertIsNone(outcome.diagnosis, reason)
 
     def test_a_row_already_on_the_sheet_is_not_written_again(self):
         service, _mailbox, state, writer = self._ready()

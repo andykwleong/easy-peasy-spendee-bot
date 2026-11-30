@@ -955,6 +955,7 @@ class EmailService:
             categories,
             getattr(self.context, "channels_for", None),
             self._now().date(),
+            fx_fetch=self.fx_fetch,
         )
         if not reviewed.approve or reviewed.proposal is None:
             self._save_diagnosis(message_id, reviewed)
@@ -1034,6 +1035,7 @@ class EmailService:
             remember_category=getattr(self.context, "remember_category", None),
             expense_records=getattr(self.context, "expense_records", None),
             stop_keyword=getattr(self.context, "stop_shop_keyword", None),
+            fx_fetch=self.fx_fetch,
         )
 
     def _finish(self, message_id: str, diagnosis: Diagnosis, text: str, *, tell: bool) -> None:

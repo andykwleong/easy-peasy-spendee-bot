@@ -10,6 +10,9 @@ from decimal import InvalidOperation
 from typing import NamedTuple
 
 from getrichbot.cards import PaymentMethod
+from getrichbot.email_mail import REASON_FX_UNAVAILABLE
+from getrichbot.email_mail import REASON_FX_UNKNOWN
+from getrichbot.email_mail import REASON_FX_YEN
 from getrichbot.email_mail import REASON_NO_AMOUNT
 from getrichbot.email_mail import REASON_NO_CARD
 from getrichbot.email_mail import REASON_NO_CARD_MATCH
@@ -29,14 +32,13 @@ from getrichbot.eval_log import mask_card_digits
 from getrichbot.eval_log import parse_eval_rows
 from getrichbot.eval_log import plain_reason
 from getrichbot.eval_log import valid_message_id
+from getrichbot.fx import RateUnavailable
+from getrichbot.fx import UnknownCurrency
+from getrichbot.fx import estimate_sgd
+from getrichbot.fx import read_money
 from getrichbot.models import PAYNOW_METHOD
 from getrichbot.models import ExpenseRow
 from getrichbot.parser import resolve_transaction_date
-
-try:
-    from getrichbot import fx as currency_fx
-except ImportError:
-    currency_fx = None
 
 DIAGNOSIS_PREFIX = "eval_diagnosis:"
 STATUS_PROPOSED = "proposed"
@@ -50,9 +52,16 @@ CAUSE_RULES = "rules"
 OPENAI_UNAVAILABLE = "I could not check this mail just now."
 MAIL_GONE = "That mail is no longer in Gmail. I did not log an amount."
 REPO = "andykwleong/easy-peasy-spendee-bot"
-_FOREIGN_CODE = re.compile(
-    r"\b(USD|EUR|GBP|AUD|JPY|MYR|IDR|THB|CNY|HKD|NZD|CHF|CAD)\b",
-    re.IGNORECASE,
+DIAGNOSE_REASONS = frozenset(
+    {
+        REASON_NO_AMOUNT,
+        REASON_NO_DATE,
+        REASON_NO_CARD,
+        REASON_NO_CARD_MATCH,
+        REASON_FX_UNAVAILABLE,
+        REASON_FX_UNKNOWN,
+        REASON_FX_YEN,
+    }
 )
 _LOCAL_CURRENCY = {"", "SGD", "S$"}
 _NUMBER = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?")
@@ -87,7 +96,7 @@ CODE_FIXES = {
     ),
     "fx_unavailable": CodeFix(
         "getrichbot/fx.py",
-        "",
+        "estimate_sgd",
         "The amount is not in Singapore dollars, and the bot cannot convert it yet.",
     ),
 }
@@ -110,6 +119,7 @@ class Proposal:
     payment_method: str
     payment_owner: str
     payment_channel: str
+    fx_note: str = ""
 
     def to_dict(self) -> dict[str, str]:
         return {
@@ -128,6 +138,7 @@ class Proposal:
             "payment_method": self.payment_method,
             "payment_owner": self.payment_owner,
             "payment_channel": self.payment_channel,
+            "fx_note": self.fx_note,
         }
 
 
@@ -311,9 +322,12 @@ def diagnose_unlogged(
     remember_category=None,
     expense_records=None,
     stop_keyword=None,
+    fx_fetch=None,
 ) -> DiagnosisOutcome:
     if not (body or "").strip():
         return DiagnosisOutcome(None, MAIL_GONE)
+    if reason_code and reason_code not in DIAGNOSE_REASONS:
+        return DiagnosisOutcome(None, plain_reason(reason_code))
     masked = mask_card_digits(body)
     try:
         decision = decide_mail(
@@ -329,15 +343,18 @@ def diagnose_unlogged(
             remember_category=remember_category,
             expense_records=expense_records,
             stop_keyword=stop_keyword,
+            fx_fetch=fx_fetch,
         )
     except Exception:
         return DiagnosisOutcome(None, OPENAI_UNAVAILABLE)
     reason_code = reason_code or decision.reason
     if decision.action == "log":
         return DiagnosisOutcome(
-            _from_rules(decision, reason_code, masked, methods, categories),
+            _from_rules(decision, reason_code, masked, methods, categories, fx_fetch),
             "",
         )
+    if reason_code not in DIAGNOSE_REASONS:
+        return DiagnosisOutcome(None, plain_reason(reason_code))
     try:
         read = ask_model(scrub_text(masked), tuple(categories))
     except Exception:
@@ -352,6 +369,7 @@ def diagnose_unlogged(
         categories=categories,
         channels_for=channels_for,
         today=today,
+        fx_fetch=fx_fetch,
     )
     return DiagnosisOutcome(diagnosis, "")
 
@@ -363,12 +381,13 @@ def recheck_stored_proposal(
     categories: tuple[str, ...],
     channels_for,
     today: date,
+    fx_fetch=None,
 ) -> Diagnosis:
     if diagnosis.proposal is None:
         return replace(diagnosis, approve=False, failed_check=diagnosis.failed_check or "I will not log this mail.")
     proposal = diagnosis.proposal
     if proposal.source == SOURCE_RULES:
-        built = _check_rules_proposal(proposal, mail_text, methods, categories)
+        built = _check_rules_proposal(proposal, mail_text, methods, categories, fx_fetch)
         sentence = "Today's rules can read this mail." if built.approve else built.failed_check
         will_do = _will_do(built.proposal) if built.approve else "I will not log this mail."
         built = replace(
@@ -389,6 +408,7 @@ def recheck_stored_proposal(
             today,
             what_went_wrong=diagnosis.what_went_wrong,
             reason_code=diagnosis.reason_code,
+            fx_fetch=fx_fetch,
         )
     reviewed = built.proposal
     if reviewed is not None:
@@ -424,6 +444,7 @@ def expense_row_for(diagnosis: Diagnosis, *, chat_id: int | str, now) -> Expense
         payment_owner=proposal.payment_owner,
         payment_channel=proposal.payment_channel,
         description=proposal.shop,
+        fx_note=proposal.fx_note,
     )
     return build_expense_row(decision, chat_id=chat_id, now=now, entry_id=proposal.entry_id)
 
@@ -440,12 +461,20 @@ def amount_in_text(amount: Decimal, text: str) -> bool:
     return False
 
 
-def _from_rules(decision, reason_code: str, mail_text: str, methods, categories) -> Diagnosis:
+def _from_rules(decision, reason_code: str, mail_text: str, methods, categories, fx_fetch=None) -> Diagnosis:
     card = _one_card(decision.last4, methods) if decision.last4 else None
+    foreign = (decision.original_currency or "").upper() not in {"", "SGD"}
+    if foreign and decision.original_amount is not None:
+        amount_text = f"{decision.original_amount:.2f}"
+        currency = decision.original_currency.upper()
+    else:
+        amount_text = f"{decision.amount:.2f}" if decision.amount is not None else ""
+        currency = "SGD"
     proposal = Proposal(
-        amount=f"{decision.amount:.2f}" if decision.amount is not None else "",
-        currency="SGD",
+        amount=amount_text,
+        currency=currency,
         sgd_amount=f"{decision.amount:.2f}" if decision.amount is not None else "",
+        fx_note=decision.fx_note or "",
         expense_date=decision.expense_date.isoformat() if decision.expense_date else "",
         shop=scrub_text(decision.shop or decision.description or ""),
         last4=decision.last4 or "",
@@ -459,7 +488,7 @@ def _from_rules(decision, reason_code: str, mail_text: str, methods, categories)
         payment_owner=decision.payment_owner or (card.owner if card else ""),
         payment_channel=decision.payment_channel or "",
     )
-    checked = _check_rules_proposal(proposal, mail_text, methods, categories)
+    checked = _check_rules_proposal(proposal, mail_text, methods, categories, fx_fetch)
     if checked.approve:
         sentence = "Today's rules can read this mail."
         will_do = _will_do(checked.proposal)
@@ -488,6 +517,7 @@ def _from_model(
     categories,
     channels_for,
     today: date,
+    fx_fetch=None,
 ) -> Diagnosis:
     what = scrub_text(str(read.get("what_went_wrong") or ""))[:500] or "I could not explain this mail."
     proposal = Proposal(
@@ -516,14 +546,25 @@ def _from_model(
         today,
         what_went_wrong=what,
         reason_code=reason_code,
+        fx_fetch=fx_fetch,
     )
 
 
-def _check_rules_proposal(proposal: Proposal, mail_text: str, methods, categories) -> Diagnosis:
+def _check_rules_proposal(proposal: Proposal, mail_text: str, methods, categories, fx_fetch=None) -> Diagnosis:
     failures: list[str] = []
-    amount = _decimal(proposal.sgd_amount or proposal.amount)
-    if amount is None or not amount_in_text(amount, mail_text):
+    foreign = proposal.currency not in {"", "SGD"}
+    shown = _decimal(proposal.amount if foreign else (proposal.sgd_amount or proposal.amount))
+    if shown is None or not amount_in_text(shown, mail_text):
         failures.append("The amount is not in the mail, so I will not log it.")
+    if foreign:
+        when = _iso_date(proposal.expense_date)
+        estimate = _sgd_estimate(shown, proposal.currency, when, fx_fetch)
+        if estimate is None:
+            failures.append(
+                f"This amount is in {proposal.currency}, and the bot cannot convert it to Singapore dollars, so I will not log it."
+            )
+        else:
+            proposal = replace(proposal, sgd_amount=f"{estimate.amount:.2f}", fx_note=estimate.note)
     parsed_date = _iso_date(proposal.expense_date)
     if parsed_date is None:
         failures.append("The date could not be read, so I will not log it.")
@@ -545,25 +586,28 @@ def _check_model_proposal(
     *,
     what_went_wrong: str,
     reason_code: str,
+    fx_fetch=None,
 ) -> Diagnosis:
     failures: list[str] = []
     data_fix = _sheet_data_fix(mail_text, methods)
     currency, foreign = _currency(proposal.currency, mail_text)
     amount = _decimal(proposal.amount)
+    parsed_date = _parse_date(proposal.expense_date, today)
     sgd_amount = ""
+    fx_note = ""
     if amount is None or not amount_in_text(amount, mail_text):
         failures.append("The amount is not in the mail, so I will not log it.")
     elif foreign:
-        converted = _to_sgd(amount, currency)
-        if converted is None:
+        estimate = _sgd_estimate(amount, currency, parsed_date, fx_fetch)
+        if estimate is None:
             failures.append(
                 f"This amount is in {currency}, and the bot cannot convert it to Singapore dollars, so I will not log it."
             )
         else:
-            sgd_amount = f"{converted:.2f}"
+            sgd_amount = f"{estimate.amount:.2f}"
+            fx_note = estimate.note
     else:
         sgd_amount = f"{amount:.2f}" if amount is not None else ""
-    parsed_date = _parse_date(proposal.expense_date, today)
     if parsed_date is None:
         failures.append("The date could not be read, so I will not log it.")
     category = _canonical_category(proposal.category, categories)
@@ -601,11 +645,12 @@ def _check_model_proposal(
         payment_owner="" if income or bank else (card.owner if card else ""),
         payment_channel="" if income or bank else channel,
         shop=proposal.shop,
+        fx_note=fx_note,
     )
     prompt_reason = ""
     if data_fix:
         prompt_reason = ""
-    elif foreign and _to_sgd(amount, currency) is None and amount is not None:
+    elif foreign and not sgd_amount and amount is not None:
         prompt_reason = "fx_unavailable"
     elif reason_code in CODE_FIXES:
         prompt_reason = reason_code
@@ -688,28 +733,32 @@ def _currency(stated: str, mail_text: str) -> tuple[str, bool]:
     code = (stated or "").strip().upper()
     if code in {"S$", "SG$"}:
         code = "SGD"
-    foreign_in_mail = _FOREIGN_CODE.search(mail_text or "")
-    if foreign_in_mail and code in _LOCAL_CURRENCY:
-        return foreign_in_mail.group(1).upper(), True
+    written = _foreign_currency(mail_text)
+    if written and (code in _LOCAL_CURRENCY or code == "SGD"):
+        return written, True
+    if written and code != written:
+        return written, True
     if code in _LOCAL_CURRENCY:
         return "SGD", False
     return code, True
 
 
-def _to_sgd(amount: Decimal | None, currency: str) -> Decimal | None:
-    if amount is None or currency_fx is None:
-        return None
-    convert = getattr(currency_fx, "to_sgd", None)
-    if convert is None:
+def _foreign_currency(mail_text: str) -> str:
+    for hit in read_money(mail_text or "", bare_numbers=False):
+        if hit.kind == "money" and hit.currency and hit.currency != "SGD":
+            return hit.currency
+        if hit.kind == "yen":
+            return "JPY"
+    return ""
+
+
+def _sgd_estimate(amount: Decimal | None, currency: str, on: date | None, fetch):
+    if amount is None or on is None or not currency or currency == "SGD":
         return None
     try:
-        result = convert(amount, currency)
-        converted = result if isinstance(result, Decimal) else Decimal(str(result))
-    except (InvalidOperation, TypeError, ValueError, ArithmeticError):
+        return estimate_sgd(amount, currency, on, fetch=fetch, with_fee=True)
+    except (RateUnavailable, UnknownCurrency):
         return None
-    if converted <= 0:
-        return None
-    return converted.quantize(Decimal("0.01"))
 
 
 def _will_do(proposal: Proposal | None) -> str:
@@ -799,4 +848,5 @@ def _parse_proposal(raw) -> Proposal | None:
         payment_method=scrub_text(str(raw.get("payment_method") or ""))[:80],
         payment_owner=scrub_text(str(raw.get("payment_owner") or ""))[:80],
         payment_channel=scrub_text(str(raw.get("payment_channel") or ""))[:40],
+        fx_note=scrub_text(str(raw.get("fx_note") or ""))[:180],
     )

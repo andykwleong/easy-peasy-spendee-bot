@@ -44,7 +44,7 @@ from getrichbot.eval_diagnosis import diagnose_unlogged
 from getrichbot.eval_diagnosis import diagnosis_key
 from getrichbot.eval_diagnosis import expense_row_for
 from getrichbot.eval_diagnosis import parse_diagnosis
-from getrichbot.eval_diagnosis import recheck
+from getrichbot.eval_diagnosis import recheck_stored_proposal
 from getrichbot.eval_diagnosis import why_for
 from getrichbot.eval_log import eval_sheet_row
 from getrichbot.eval_log import failed_message_ids
@@ -880,7 +880,6 @@ class EmailService:
             LOGGER.exception("Could not diagnose an unlogged mail. Nothing extra was logged.")
 
     def open_unlogged(self, message_id: str) -> dict:
-        """Read one unlogged mail and diagnose it when no diagnosis is stored yet."""
         if not valid_message_id(message_id):
             return {"ok": False, "message": "I could not read that mail."}
         try:
@@ -897,7 +896,7 @@ class EmailService:
         outcome = self._ensure_diagnosis(message_id, subject, body, addresses, reason)
         prompt = ""
         if outcome.diagnosis is not None:
-            public = outcome.diagnosis.public()
+            public = outcome.diagnosis.eval_page_fields()
             if outcome.diagnosis.prompt_reason:
                 expected = outcome.diagnosis.what_i_will_do
                 if not outcome.diagnosis.approve:
@@ -949,7 +948,7 @@ class EmailService:
         except Exception:
             LOGGER.exception("Could not read cards or categories before approval.")
             return DiagnosisSettle(False, "I could not read the sheet, so I did not log it.")
-        reviewed = recheck(
+        reviewed = recheck_stored_proposal(
             diagnosis,
             mask_card_digits(body),
             methods,

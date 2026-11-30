@@ -10,6 +10,7 @@ LOGGER = logging.getLogger(__name__)
 from pydantic import BaseModel, Field
 
 from getrichbot.categories import ALL_CATEGORIES, SHOPPING_CATEGORIES, category_guidance_text
+from getrichbot.eval_diagnosis import scrub_text
 from getrichbot.models import ExpenseRecord
 
 
@@ -195,11 +196,7 @@ class AIInterpreter:
         return response.output_parsed
 
     def read_unlogged_mail(self, mail_text: str, categories: tuple[str, ...]) -> dict:
-        """One structured read of a mail the rules did not log.
-
-        ``mail_text`` must already have card numbers masked and email addresses
-        removed. The model name is the one this interpreter was given.
-        """
+        mail_text = scrub_text(mail_text)
         names = tuple(category for category in categories if category)
         category_text = "\n".join(f"- {category}" for category in names) or "- (none)"
         system = (

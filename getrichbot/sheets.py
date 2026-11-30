@@ -250,11 +250,6 @@ class SheetsClient:
         self._note_sheet_write(EVAL_LOG_SHEET)
 
     def mark_eval_fixed(self, message_id: str, entry_id: str) -> None:
-        """Mark one unlogged mail as handled after Approve writes its expense row.
-
-        Writes the result cell and the entry id. Category cells stay as they are.
-        A second call finds a pass row and writes nothing.
-        """
         if not message_id or not entry_id or self._sheet_id(EVAL_LOG_SHEET) is None:
             return
         rows = self.get_eval_log_rows()

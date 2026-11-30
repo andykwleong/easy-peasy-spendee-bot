@@ -1,10 +1,3 @@
-"""Why an unlogged bank mail failed, and the one row Approve may write.
-
-The record lives in Bot State under ``eval_diagnosis:`` plus the Gmail message
-id. It does not contain the mail body, a full card number, or an email address.
-The cursor prompt is built when the mail is open and is not stored.
-"""
-
 from __future__ import annotations
 
 import json
@@ -14,6 +7,7 @@ from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from decimal import InvalidOperation
+from typing import NamedTuple
 
 from getrichbot.cards import PaymentMethod
 from getrichbot.email_mail import REASON_NO_AMOUNT
@@ -29,6 +23,7 @@ from getrichbot.email_mail import build_expense_row
 from getrichbot.email_mail import choose_channel
 from getrichbot.email_mail import decide_mail
 from getrichbot.email_mail import match_cards_by_last4
+from getrichbot.eval_log import EVAL_HEADERS
 from getrichbot.eval_log import limit_mail_text
 from getrichbot.eval_log import mask_card_digits
 from getrichbot.eval_log import parse_eval_rows
@@ -62,29 +57,35 @@ _FOREIGN_CODE = re.compile(
 _LOCAL_CURRENCY = {"", "SGD", "S$"}
 _NUMBER = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?")
 
-# File and function names are fixed here. The model does not choose them.
+
+class CodeFix(NamedTuple):
+    path: str
+    function: str
+    cause: str
+
+
 CODE_FIXES = {
-    REASON_NO_AMOUNT: (
+    REASON_NO_AMOUNT: CodeFix(
         "getrichbot/email_mail.py",
         "_AMOUNT_RE and _amounts",
         "The amount rules did not find an amount in this mail.",
     ),
-    REASON_NO_DATE: (
+    REASON_NO_DATE: CodeFix(
         "getrichbot/email_mail.py",
         "_mail_date",
         "The date rules did not find a purchase date in this mail.",
     ),
-    REASON_NO_CARD: (
+    REASON_NO_CARD: CodeFix(
         "getrichbot/email_mail.py",
         "_last4s and match_cards_by_last4, and the Payment Methods Last 4 column",
         "The card rules did not find a last 4 in this mail.",
     ),
-    REASON_NO_CARD_MATCH: (
+    REASON_NO_CARD_MATCH: CodeFix(
         "getrichbot/email_mail.py",
         "_last4s and match_cards_by_last4, and the Payment Methods Last 4 column",
         "A last 4 was found, but it does not match exactly one Payment Methods row.",
     ),
-    "fx_unavailable": (
+    "fx_unavailable": CodeFix(
         "getrichbot/fx.py",
         "",
         "The amount is not in Singapore dollars, and the bot cannot convert it yet.",
@@ -145,8 +146,7 @@ class Diagnosis:
     told: bool
     proposal: Proposal | None
 
-    def public(self) -> dict:
-        """Fields the Eval page can show. No mail body and no card number."""
+    def eval_page_fields(self) -> dict:
         return {
             "status": self.status,
             "what_went_wrong": self.what_went_wrong,
@@ -187,7 +187,6 @@ def diagnosis_key(message_id: str) -> str:
 
 
 def scrub_text(value: str) -> str:
-    """Drop email addresses and hide a full card number."""
     masked = mask_card_digits(value or "")
     return _EMAIL_RE.sub("[email]", masked)
 
@@ -195,7 +194,7 @@ def scrub_text(value: str) -> str:
 def why_for(reason_code: str) -> str:
     found = CODE_FIXES.get(reason_code)
     if found is not None:
-        return found[2]
+        return found.cause
     text = plain_reason(reason_code)
     if text == "Not logged":
         return "This mail was not logged, and the saved reason is not one of the mail rules."
@@ -203,12 +202,10 @@ def why_for(reason_code: str) -> str:
 
 
 def cursor_prompt(reason_code: str, mail_text: str, expected: str) -> str:
-    """A paste-ready note. The wording comes from this template, not from the model."""
     found = CODE_FIXES.get(reason_code)
     if found is None:
         return ""
-    path, function, cause = found
-    where = f"{path}, {function}" if function else path
+    where = f"{found.path}, {found.function}" if found.function else found.path
     fixture = scrub_text(limit_mail_text(mail_text or ""))
     expected_line = scrub_text(expected or "Do not log a guessed amount.")
     return "\n".join(
@@ -220,7 +217,7 @@ def cursor_prompt(reason_code: str, mail_text: str, expected: str) -> str:
             "Open a pull request from a new branch. Never push to main. Main auto-deploys to Railway.",
             "",
             f"Reason code: {reason_code}",
-            f"Cause: {cause}",
+            f"Cause: {found.cause}",
             f"Where to look: {where}",
             "",
             "Regression fixture (card numbers masked, email addresses removed):",
@@ -275,19 +272,27 @@ def diagnoses_by_message(rows: list[list[str]] | None) -> dict[str, dict]:
         diagnosis = parse_diagnosis(str(row[1] if len(row) > 1 else ""))
         if diagnosis is None:
             continue
-        found[message_id] = diagnosis.public()
+        found[message_id] = diagnosis.eval_page_fields()
     return found
 
 
 def fixed_eval_cells(raw_rows: list[list[str]] | None, message_id: str, entry_id: str) -> list[tuple[str, str]]:
-    """Result and entry id cells for one approved mail. Category cells stay as they are."""
     cells: list[tuple[str, str]] = []
     for row in parse_eval_rows(raw_rows):
         if row.message_id != message_id or row.result == "pass":
             continue
-        cells.append((f"E{row.row_number}", "pass"))
-        cells.append((f"G{row.row_number}", entry_id))
+        cells.append((_eval_cell("Result", row.row_number), "pass"))
+        cells.append((_eval_cell("Entry Id", row.row_number), entry_id))
     return cells
+
+
+def _eval_cell(header: str, row_number: int) -> str:
+    index = EVAL_HEADERS.index(header) + 1
+    letters = ""
+    while index:
+        index, remainder = divmod(index - 1, 26)
+        letters = chr(65 + remainder) + letters
+    return f"{letters}{row_number}"
 
 
 def diagnose_unlogged(
@@ -307,7 +312,6 @@ def diagnose_unlogged(
     expense_records=None,
     stop_keyword=None,
 ) -> DiagnosisOutcome:
-    """Re-run today's mail rules, then ask the model once if those rules still will not log."""
     if not (body or "").strip():
         return DiagnosisOutcome(None, MAIL_GONE)
     masked = mask_card_digits(body)
@@ -352,7 +356,7 @@ def diagnose_unlogged(
     return DiagnosisOutcome(diagnosis, "")
 
 
-def recheck(
+def recheck_stored_proposal(
     diagnosis: Diagnosis,
     mail_text: str,
     methods: tuple[PaymentMethod, ...],
@@ -360,7 +364,6 @@ def recheck(
     channels_for,
     today: date,
 ) -> Diagnosis:
-    """Run the same checks again on the stored proposal. Does not call the model."""
     if diagnosis.proposal is None:
         return replace(diagnosis, approve=False, failed_check=diagnosis.failed_check or "I will not log this mail.")
     proposal = diagnosis.proposal
@@ -606,7 +609,8 @@ def _check_model_proposal(
         prompt_reason = "fx_unavailable"
     elif reason_code in CODE_FIXES:
         prompt_reason = reason_code
-    why = data_fix or (CODE_FIXES.get(prompt_reason) or ("", "", why_for(reason_code)))[2]
+    fix = CODE_FIXES.get(prompt_reason)
+    why = data_fix or (fix.cause if fix is not None else why_for(reason_code))
     diagnosis = _checked(filled, failures, reason_code=reason_code, what_went_wrong=what_went_wrong)
     will_do = _will_do(diagnosis.proposal) if diagnosis.approve and diagnosis.proposal else "I will not log this mail."
     if diagnosis.approve and diagnosis.proposal and diagnosis.proposal.source == SOURCE_MODEL:

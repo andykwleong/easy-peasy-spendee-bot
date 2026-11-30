@@ -987,7 +987,6 @@ class DashboardApp:
         return rows
 
     def _state_rows(self) -> list[list[str]]:
-        """Bot State rows. A failed read leaves marks and diagnoses off the page."""
         reader = getattr(self.context.sheets, "get_state_rows", None)
         if reader is None:
             return []

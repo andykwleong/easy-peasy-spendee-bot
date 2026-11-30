@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 import time
 import unittest
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from urllib.parse import urlencode
@@ -14,6 +16,8 @@ from getrichbot.bot import FinanceBot
 from getrichbot.cards import parse_payment_config
 from getrichbot.categories import DEFAULT_CATEGORY_CONFIG, configure_category_config
 from getrichbot.dashboard_http import DashboardApp, DashboardContext
+from getrichbot.models import ExpenseRecord
+from getrichbot.row_edits import record_for_message_id
 
 TOKEN = "test-bot-token"
 NOW = int(time.time())
@@ -34,6 +38,8 @@ class Settings:
     payment_methods_sheet = "Payment Methods"
     card_limits_sheet = "Card Limits"
     card_usage_sheet = "Card Usage"
+    bot_state_sheet = "Bot State"
+    category_keywords_sheet = "Category Keywords"
     me_label = "Alex"
     wife_label = "Sam"
     openai_api_key = None
@@ -49,8 +55,11 @@ class Settings:
 
 
 class Sheets:
-    def __init__(self):
+    def __init__(self, records=None):
         self.rows = []
+        self.records = list(records or [])
+        self.updates = []
+        self.keywords = []
         self.summary = None
         self.state = {}
         self.config = parse_payment_config(
@@ -68,16 +77,34 @@ class Sheets:
         return self.config
 
     def get_expense_records(self, sheet_name, timeout_seconds=None):
+        return list(self.records)
+
+    def get_card_usage_records(self, sheet_name):
         return []
 
     def append_expense(self, sheet_name, row):
         self.rows.append(row)
 
+    def update_expense_record(self, sheet_name, row_number, **updates):
+        self.updates.append({"row_number": row_number, **updates})
+        for index, record in enumerate(self.records):
+            if record.row_number == row_number:
+                self.records[index] = replace(record, **updates)
+
     def update_monthly_summary(self, sheet_name, rows, timeout_seconds=None):
         self.summary = rows
 
+    def get_state_value(self, sheet_name, key):
+        return self.state.get(key, "")
+
     def set_state_value(self, sheet_name, key, value):
         self.state[key] = value
+
+    def upsert_category_keyword(self, sheet_name, keyword, category):
+        self.keywords.append((keyword, category))
+
+    def deactivate_category_keyword(self, sheet_name, keyword):
+        self.keywords.append((keyword, "off"))
 
 
 def labels(user_id: int):
@@ -275,3 +302,219 @@ class DashboardExpenseTests(unittest.TestCase):
         self.assertIn('aria-label", "Expense text"', script)
         self.assertIn('aria-label", "Send expense"', script)
         self.assertIn("Add an expense", script)
+
+    def test_bare_category_saves_the_waiting_dashboard_expense(self):
+        email = _email_row()
+        app, sheets, _bot = _linked_app(email)
+
+        asked = post(app, 111, {"text": "zxqv 12"})
+        filled = post(app, 111, {"text": "Food"})
+
+        self.assertEqual(asked[0], 200)
+        self.assertIn("need a category", asked[1]["replies"][0]["text"])
+        self.assertEqual(filled[0], 200)
+        self.assertIn("Which payment method?", filled[1]["replies"][0]["text"])
+        self.assertEqual(sheets.rows, [])
+        self.assertEqual(sheets.updates, [])
+        self.assertEqual(sheets.keywords, [])
+        self.assertEqual(sheets.records[0].category, "")
+
+        chosen = post(app, 111, {"callback": filled[1]["replies"][0]["buttons"][0]["callback"]})
+
+        self.assertEqual(chosen[0], 200)
+        self.assertEqual(len(sheets.rows), 1)
+        row = sheets.rows[0]
+        self.assertEqual(row.category, "Food")
+        self.assertEqual(row.amount, Decimal("12.00"))
+        self.assertEqual(sheets.records[0].category, "")
+        self.assertEqual(sheets.updates, [])
+        self.assertEqual(sheets.keywords, [])
+        self.assertEqual(row.telegram_message_id, "dashboard:1")
+        shadow = replace(email, row_number=9, entry_id="dash01", telegram_message_id=row.telegram_message_id)
+        self.assertIsNone(record_for_message_id([email, shadow], "1"))
+        self.assertEqual(record_for_message_id([email, shadow], "9001").entry_id, email.entry_id)
+
+    def test_bare_category_with_nothing_pending_changes_nothing(self):
+        email = _email_row()
+        app, sheets, _bot = _linked_app(email)
+
+        status, body = post(app, 111, {"text": "Food"})
+
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            [reply["text"] for reply in body["replies"]],
+            ["Nothing is waiting for a category. To change a saved expense, use Fix tagging."],
+        )
+        self.assertEqual(sheets.rows, [])
+        self.assertEqual(sheets.updates, [])
+        self.assertEqual(sheets.keywords, [])
+        self.assertEqual(sheets.records[0].category, "")
+        self.assertEqual(sheets.state["last_bot_message_id"], "9001")
+
+    def test_bare_category_saves_the_waiting_telegram_expense(self):
+        email = _email_row()
+        _app, sheets, bot = _linked_app(email)
+
+        asked = asyncio.run(_send(bot, "zxqv 12", 42))
+        filled = asyncio.run(_send(bot, "Food", 43))
+
+        self.assertIn("need a category", asked.message.replies[0][0])
+        self.assertIn("Which payment method?", filled.message.replies[0][0])
+        self.assertEqual(sheets.rows, [])
+        self.assertEqual(sheets.records[0].category, "")
+
+        saved = asyncio.run(_choose_payment(bot, filled.message.replies[0][1]))
+
+        self.assertEqual(len(sheets.rows), 1)
+        self.assertEqual(sheets.rows[0].category, "Food")
+        self.assertEqual(sheets.rows[0].amount, Decimal("12.00"))
+        self.assertEqual(sheets.rows[0].telegram_message_id, 42)
+        self.assertEqual(sheets.records[0].category, "")
+        self.assertEqual(sheets.updates, [])
+        self.assertEqual(sheets.keywords, [])
+        self.assertIn("Logged $12.00", saved.replies[0][0])
+
+    def test_quoting_food_still_updates_the_email_row(self):
+        email = _email_row()
+        _app, sheets, bot = _linked_app(email)
+        notice = _Reply(9001, "Logged $40.00 at Sample Shop - 8 October 2026 [eml111]\nCategory is missing. Reply to this message with the category.")
+
+        update = asyncio.run(_send(bot, "Food", 44, reply=notice))
+
+        self.assertEqual(sheets.rows, [])
+        self.assertEqual(len(sheets.updates), 1)
+        self.assertEqual(sheets.records[0].category, "Food")
+        self.assertEqual(sheets.records[0].entry_id, "eml111")
+        self.assertEqual(sheets.keywords, [("sample shop", "Food")])
+        self.assertIn("[eml111]", update.message.replies[0][0])
+        self.assertIn("Food", update.message.replies[0][0])
+
+    def test_dashboard_change_category_names_the_latest_row(self):
+        email = _email_row()
+        later = _later_row()
+        app, sheets, _bot = _linked_app(email, later)
+
+        status, body = post(app, 111, {"text": "change category to Food"})
+
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            body["replies"][0]["text"],
+            "Updated $8.50 to Food - 21 October 2026 [new222]",
+        )
+        self.assertEqual(sheets.records[0].category, "")
+        self.assertEqual(sheets.records[1].category, "Food")
+        self.assertEqual(sheets.rows, [])
+        self.assertEqual(sheets.keywords, [])
+
+
+def _email_row() -> ExpenseRecord:
+    return ExpenseRecord(
+        row_number=4,
+        entry_id="eml111",
+        timestamp="09:00:00",
+        expense_date="2026-10-08",
+        month="2026-10",
+        logged_by="Alex",
+        raw_input="email: Sample Shop",
+        amount=Decimal("40.00"),
+        category="",
+        description="Sample Shop",
+        input_type="Email",
+        status="Confirmed",
+        payment_method="Sample Visa",
+        telegram_message_id="9001",
+    )
+
+
+def _later_row() -> ExpenseRecord:
+    return ExpenseRecord(
+        row_number=8,
+        entry_id="new222",
+        timestamp="18:30:00",
+        expense_date="2026-10-21",
+        month="2026-10",
+        logged_by="Alex",
+        raw_input="market 8.50",
+        amount=Decimal("8.50"),
+        category="Groceries",
+        description="Sample Market",
+        input_type="Text",
+        status="Confirmed",
+        payment_method="Sample Visa",
+        telegram_message_id="8002",
+    )
+
+
+def _linked_app(*records: ExpenseRecord):
+    sheets = Sheets(records)
+    sheets.state["last_bot_message_id"] = "9001"
+    return app_for(sheets)
+
+
+class _Actor:
+    def __init__(self, actor_id: int):
+        self.id = actor_id
+
+
+class _Reply:
+    def __init__(self, message_id: int, text: str):
+        self.message_id = message_id
+        self.text = text
+        self.caption = None
+
+
+class _TelegramMessage:
+    def __init__(self, text: str, message_id: int, chat_id: int, reply=None):
+        self.text = text
+        self.message_id = message_id
+        self.chat_id = chat_id
+        self.reply_to_message = reply
+        self.replies = []
+
+    async def reply_text(self, text: str, **kwargs):
+        self.replies.append((text, kwargs.get("reply_markup")))
+
+    async def edit_message_text(self, text: str, **kwargs):
+        await self.reply_text(text, **kwargs)
+
+    async def edit_message_reply_markup(self, **kwargs):
+        return None
+
+
+class _Query:
+    def __init__(self, data: str, message: _TelegramMessage):
+        self.data = data
+        self.message = message
+
+    async def answer(self, text: str | None = None, **kwargs):
+        return None
+
+    async def edit_message_text(self, text: str, **kwargs):
+        await self.message.edit_message_text(text, **kwargs)
+
+    async def edit_message_reply_markup(self, **kwargs):
+        await self.message.edit_message_reply_markup(**kwargs)
+
+
+class _TelegramUpdate:
+    def __init__(self, text: str, message_id: int, reply=None):
+        self.effective_user = _Actor(111)
+        self.effective_chat = _Actor(-100)
+        self.message = _TelegramMessage(text, message_id, -100, reply)
+        self.callback_query = None
+
+
+async def _send(bot: FinanceBot, text: str, message_id: int, reply=None) -> _TelegramUpdate:
+    update = _TelegramUpdate(text, message_id, reply)
+    await bot.handle_text(update, None)
+    return update
+
+
+async def _choose_payment(bot: FinanceBot, markup) -> _TelegramMessage:
+    button = markup.inline_keyboard[0][0]
+    message = _TelegramMessage("", 45, -100)
+    update = _TelegramUpdate("", 45)
+    update.message = None
+    update.callback_query = _Query(button.callback_data, message)
+    await bot.handle_payment_method_callback(update, None)
+    return message

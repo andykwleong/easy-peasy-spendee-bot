@@ -247,6 +247,12 @@ def dashboard_expense_turn():
         _dashboard_expense.reset(token)
 
 
+def sheet_message_id(message_id: int | str) -> int | str:
+    if not _dashboard_expense.get():
+        return message_id
+    return f"dashboard:{message_id}"
+
+
 class FinanceBot:
     def __init__(self, settings: Settings, sheets: SheetsClient):
         self.settings = settings
@@ -1697,6 +1703,15 @@ class FinanceBot:
             return False
         reply = getattr(update.message, "reply_to_message", None)
         reply_id = getattr(reply, "message_id", None) if reply is not None else None
+        if _dashboard_expense.get():
+            reply_id = None
+        if reply_id in (None, "") and self._matching_pending(update):
+            return False
+        if _dashboard_expense.get():
+            await update.message.reply_text(
+                "Nothing is waiting for a category. To change a saved expense, use Fix tagging."
+            )
+            return True
         last_id = None
         if reply_id is None and hasattr(self.sheets, "get_state_value"):
             last_id = self.sheets.get_state_value(self.settings.bot_state_sheet, LAST_BOT_MESSAGE_KEY)
@@ -1769,13 +1784,17 @@ class FinanceBot:
         reply = getattr(update.message, "reply_to_message", None)
         reply_id = None
         reply_entry_id = None
-        if reply is not None:
+        if reply is not None and not _dashboard_expense.get():
             reply_id = getattr(reply, "message_id", None)
             replied_text = getattr(reply, "text", None) or getattr(reply, "caption", None) or ""
             reply_entry_id = entry_id_in_text(replied_text)
+        explicit_reply = reply_id not in (None, "") or reply_entry_id not in (None, "")
+        if not explicit_reply and self._matching_pending(update):
+            return False
         last_id = None
         if (
-            reply_id in (None, "")
+            not explicit_reply
+            and not _dashboard_expense.get()
             and hasattr(self.sheets, "get_state_value")
             and hasattr(self.settings, "bot_state_sheet")
         ):
@@ -2280,7 +2299,7 @@ class FinanceBot:
                 input_type="Fixed",
                 status="Confirmed",
                 telegram_chat_id=chat_id,
-                telegram_message_id=message_id,
+                telegram_message_id=sheet_message_id(message_id),
                 transaction_type="Fixed",
             )
             self.sheets.append_expense(self.settings.raw_expenses_sheet, row)
@@ -3450,7 +3469,7 @@ class FinanceBot:
             input_type=input_type,
             status=status,
             telegram_chat_id=update.effective_chat.id,
-            telegram_message_id=update.message.message_id,
+            telegram_message_id=sheet_message_id(update.message.message_id),
             transaction_type=_transaction_type_for_category(category, input_type),
             payment_method=payment_method,
             payment_owner=payment_owner,
@@ -3496,7 +3515,7 @@ class FinanceBot:
             input_type=input_type,
             status=status,
             telegram_chat_id=pending.chat_id,
-            telegram_message_id=pending.message_id,
+            telegram_message_id=sheet_message_id(pending.message_id),
             transaction_type=_transaction_type_for_category(category, input_type),
             payment_method=payment_method,
             payment_owner=payment_owner,
@@ -3524,7 +3543,7 @@ class FinanceBot:
             usage_type=_card_usage_type(draft.raw_input),
             status="Confirmed",
             telegram_chat_id=pending.chat_id,
-            telegram_message_id=pending.message_id,
+            telegram_message_id=sheet_message_id(pending.message_id),
         )
 
     def _targets_group(self, chat_id: int | str | None) -> bool:

@@ -3,12 +3,12 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 from getrichbot.categories import BILL_PRIORITY_KEYWORDS, CATEGORY_KEYWORDS, SHOPPING_CATEGORIES, SHOPPING_KEYWORDS
+from getrichbot.fx import MoneyHit
+from getrichbot.fx import read_money
 from getrichbot.models import ExpenseDraft
-
-AMOUNT_RE = re.compile(r"(?:(?:S\$|\$)\s*)?(\d+(?:,\d{3})*(?:\.\d{1,2})?)", re.IGNORECASE)
 ENTRY_ID_RE = re.compile(r"^[a-f0-9]{6}$", re.IGNORECASE)
 ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{1,2}-\d{1,2})\b")
 SLASH_DATE_RE = re.compile(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b")
@@ -210,24 +210,8 @@ def parse_expense(
     cleaned = " ".join(text.strip().split())
     if ENTRY_ID_RE.fullmatch(cleaned):
         return None
-
-    amount = _extract_amount(cleaned)
-    if amount is None:
-        return None
-
     reference_date = today or date.today()
-    expense_date, without_date, needs_date_confirmation = _extract_expense_date(cleaned, reference_date)
-    description = _description_without_amount(without_date)
-    category, confidence = _categorize(description, logged_by, me_label, wife_label)
-    return ExpenseDraft(
-        raw_input=cleaned,
-        amount=amount,
-        category=category,
-        description=description or cleaned,
-        confidence=confidence,
-        expense_date=expense_date,
-        needs_date_confirmation=needs_date_confirmation,
-    )
+    return _parse_single_expense(cleaned, logged_by, me_label, wife_label, reference_date)
 
 
 def parse_expenses(
@@ -243,31 +227,29 @@ def parse_expenses(
 
     reference_date = today or date.today()
     expense_date, without_date, needs_date_confirmation = _extract_expense_date(cleaned, reference_date)
-    matches = list(AMOUNT_RE.finditer(without_date))
-    if len(matches) < 2 or not _has_amount_list_separators(without_date, matches):
+    hits = read_money(without_date, bare_numbers=True)
+    problem = _blocking_hit(hits)
+    if problem is not None:
+        return [_problem_draft(cleaned, problem, expense_date, needs_date_confirmation)]
+    amounts = [hit for hit in hits if hit.kind == "money" and hit.amount > 0]
+    if len(amounts) < 2 or not _has_amount_list_separators(without_date, amounts):
         draft = _parse_single_expense(cleaned, logged_by, me_label, wife_label, reference_date)
         return [draft] if draft is not None else []
 
-    description = _description_without_amounts(without_date, matches)
+    description = _description_without_spans(without_date, [(hit.start, hit.end) for hit in amounts])
     category, confidence = _categorize(description, logged_by, me_label, wife_label)
-    parsed_amounts = []
-    for match in matches:
-        amount = _amount_from_match(match)
-        if amount is None:
-            return []
-        parsed_amounts.append(amount)
-
     return [
         ExpenseDraft(
             raw_input=cleaned,
-            amount=amount,
+            amount=hit.amount,
             category=category,
             description=description or cleaned,
             confidence=confidence,
             expense_date=expense_date or reference_date,
             needs_date_confirmation=needs_date_confirmation,
+            currency=hit.currency,
         )
-        for amount in parsed_amounts
+        for hit in amounts
     ]
 
 
@@ -279,66 +261,78 @@ def _parse_single_expense(
     reference_date: date,
 ) -> ExpenseDraft | None:
     expense_date, without_date, needs_date_confirmation = _extract_expense_date(cleaned, reference_date)
-    amount = _extract_amount(without_date)
-    if amount is None:
+    hits = read_money(without_date, bare_numbers=True)
+    problem = _blocking_hit(hits)
+    if problem is not None:
+        return _problem_draft(cleaned, problem, expense_date, needs_date_confirmation)
+    amounts = [hit for hit in hits if hit.kind == "money" and hit.amount > 0]
+    if not amounts:
         return None
 
-    description = _description_without_amount(without_date)
+    # Household expense messages normally have one amount. If there are multiple,
+    # take the last one because "dinner for 2 60" is common.
+    chosen = amounts[-1]
+    description = _description_without_spans(without_date, [(chosen.start, chosen.end)])
     category, confidence = _categorize(description, logged_by, me_label, wife_label)
     return ExpenseDraft(
         raw_input=cleaned,
-        amount=amount,
+        amount=chosen.amount,
         category=category,
         description=description or cleaned,
         confidence=confidence,
         expense_date=expense_date,
         needs_date_confirmation=needs_date_confirmation,
+        currency=chosen.currency,
     )
 
 
-def _extract_amount(text: str) -> Decimal | None:
-    matches = list(AMOUNT_RE.finditer(text))
-    if not matches:
+def _blocking_hit(hits: list[MoneyHit]) -> MoneyHit | None:
+    for hit in hits:
+        if hit.kind in {"yen", "unknown"}:
+            return hit
+    if any(hit.kind == "money" and hit.amount > 0 for hit in hits):
         return None
-
-    # Household expense messages normally have one amount. If there are multiple,
-    # take the last one because "dinner for 2 60" is common.
-    return _amount_from_match(matches[-1])
-
-
-def _amount_from_match(match: re.Match[str]) -> Decimal | None:
-    raw = match.group(1).replace(",", "")
-    try:
-        return Decimal(raw)
-    except InvalidOperation:
-        return None
+    for hit in hits:
+        if hit.kind == "rejected":
+            return hit
+    return None
 
 
-def _description_without_amount(text: str) -> str:
-    matches = list(AMOUNT_RE.finditer(text))
-    if not matches:
-        return text
-    match = matches[-1]
-    before = text[: match.start()].strip(" -:")
-    after = text[match.end() :].strip(" -:")
-    return " ".join(part for part in [before, after] if part).strip()
+def _problem_draft(
+    cleaned: str,
+    hit: MoneyHit,
+    expense_date: date | None,
+    needs_date_confirmation: bool,
+) -> ExpenseDraft:
+    return ExpenseDraft(
+        raw_input=cleaned,
+        amount=hit.amount if hit.amount > 0 else Decimal("0"),
+        category=None,
+        description=cleaned,
+        confidence=0,
+        expense_date=expense_date,
+        needs_date_confirmation=needs_date_confirmation,
+        currency="",
+        money_problem=hit.kind,
+        money_token=hit.token,
+    )
 
 
-def _description_without_amounts(text: str, matches: list[re.Match[str]]) -> str:
+def _description_without_spans(text: str, spans: list[tuple[int, int]]) -> str:
     parts = []
     position = 0
-    for match in matches:
-        parts.append(text[position: match.start()])
-        position = match.end()
+    for start, end in spans:
+        parts.append(text[position:start])
+        position = end
     parts.append(text[position:])
     description = "".join(parts)
     description = re.sub(r"\b(?:and|plus)\b|[,&+]", " ", description, flags=re.IGNORECASE)
     return " ".join(description.strip(" -:").split())
 
 
-def _has_amount_list_separators(text: str, matches: list[re.Match[str]]) -> bool:
-    for previous, current in zip(matches, matches[1:]):
-        separator = text[previous.end(): current.start()].strip().lower()
+def _has_amount_list_separators(text: str, hits: list[MoneyHit]) -> bool:
+    for previous, current in zip(hits, hits[1:]):
+        separator = text[previous.end: current.start].strip().lower()
         if not re.fullmatch(r"(?:and|plus|[,&+])", separator):
             return False
     return True

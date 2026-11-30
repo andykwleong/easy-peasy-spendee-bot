@@ -24,6 +24,9 @@ from getrichbot.email_mail import REASON_REVERSAL
 from getrichbot.email_mail import REASON_REVERSAL_MISSING
 from getrichbot.email_mail import REASON_SALARY
 from getrichbot.email_mail import REASON_SHEET_UNREADABLE
+from getrichbot.email_mail import REASON_FX_UNAVAILABLE
+from getrichbot.email_mail import REASON_FX_UNKNOWN
+from getrichbot.email_mail import REASON_FX_YEN
 from getrichbot.email_mail import REASON_STATEMENT
 from getrichbot.group_post import MESSAGE_FAIL
 from getrichbot.group_post import MESSAGE_SENT
@@ -65,6 +68,9 @@ PLAIN_REASONS = {
     REASON_DUPLICATE: "Possible duplicate, not logged yet",
     REASON_SHEET_UNREADABLE: "Could not read the card list",
     REASON_NOT_WRITTEN: "The sheet did not save the row",
+    REASON_FX_UNAVAILABLE: "Exchange rate unavailable",
+    REASON_FX_UNKNOWN: "Unknown currency",
+    REASON_FX_YEN: "Need JPY or CNY",
 }
 
 

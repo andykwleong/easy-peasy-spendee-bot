@@ -44,6 +44,7 @@ Your private category configuration usually lives in the Google Sheet `Categorie
 - It does not need bank login access.
 - It does not scrape your bank account automatically.
 - It does not send bank email to OpenAI.
+- A foreign purchase asks Frankfurter for one exchange rate. That request sends the currency code and the transaction date. It does not send the amount, the shop, the card, or the email.
 - It does not store or require full card numbers.
 - It does not intentionally store screenshots or voice notes after processing.
 - It does not make background OpenAI calls unless handling a message, media upload, natural-language action, or scheduled summary/reminder logic that needs bot processing.

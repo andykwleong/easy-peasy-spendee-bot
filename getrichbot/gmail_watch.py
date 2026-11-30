@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import date
 from datetime import datetime
 from decimal import Decimal
+from decimal import InvalidOperation
 from typing import Callable
 
 from google.auth.exceptions import RefreshError
@@ -36,6 +37,11 @@ from getrichbot.shop_lookup import lookup_shop_text
 from getrichbot.ai import pick_existing_category
 from getrichbot.email_mail import REVERSAL_MISSING_TEXT
 from getrichbot.email_mail import decide_mail
+from getrichbot.fx import RateUnavailable
+from getrichbot.fx import UnknownCurrency
+from getrichbot.fx import bare_sgd_amount
+from getrichbot.fx import estimate_sgd
+from getrichbot.shop_category import purchase_category
 from getrichbot.email_mail import mixed_shop_notice
 from getrichbot.gmail_api import GmailApiMailbox
 from getrichbot.gmail_api import HistoryExpired
@@ -48,6 +54,7 @@ LOGGER = logging.getLogger(__name__)
 HISTORY_KEY = "gmail_history_id"
 PAUSED_KEY = "gmail_paused"
 BACKLOG_KEY = "gmail_backlog_ids"
+FX_HOLD_KEY = "fx_hold"
 PENDING_CHANNEL_KEY = "gmail_pending_channel"
 GMAIL_STOPPED_KEY = "gmail_reading_stopped"
 GMAIL_STOPPED_TEXT = "Gmail reading has stopped. You need to sign in again."
@@ -192,6 +199,7 @@ class EmailService:
         self._tap_stage = threading.local()
         self._lock = threading.RLock()
         self.eval_log = None
+        self.fx_fetch = None
 
     def bind_notifier(self, loop, send) -> None:
         def notify(text: str) -> None:
@@ -658,6 +666,8 @@ class EmailService:
             self._record_eval(message_id, sender, subject, result="fail", reason=decision.reason or REASON_NOT_WRITTEN)
             return []
         if decision.action == "ask":
+            if decision.fx_hold:
+                self._remember_fx(message_id, decision)
             if decision.kind == "channel":
                 self._remember_channel(message_id, decision)
                 self.state.set(_message_key(message_id), "channel")
@@ -812,10 +822,137 @@ class EmailService:
             channels_for=self.context.channels_for,
             category_for=self.context.category_for,
             today=self._now().date(),
+            fx_fetch=self.fx_fetch,
             remember_category=getattr(self.context, "remember_category", None),
             expense_records=getattr(self.context, "expense_records", None),
             stop_keyword=getattr(self.context, "stop_shop_keyword", None),
         )
+
+    def _remember_fx(self, message_id: str, decision: EmailDecision) -> None:
+        """One open foreign-amount question. A newer mail replaces it.
+
+        The marker keeps the amount, the date, the shop, and the last 4 digits.
+        It does not keep the mail body or the full card number. A restart still
+        has it, because it lives in Bot State. Answering clears it.
+        """
+        payload = {
+            "message_id": message_id,
+            "kind": decision.fx_hold,
+            "amount": format(decision.original_amount or decision.amount or Decimal("0"), "f"),
+            "currency": decision.original_currency,
+            "date": decision.expense_date.isoformat() if decision.expense_date else "",
+            "shop": decision.shop,
+            "last4": decision.last4,
+            "logged_by": decision.logged_by,
+            "payment_method": decision.payment_method,
+            "payment_owner": decision.payment_owner,
+            "payment_channel": decision.payment_channel,
+            "with_fee": (decision.payment_method or "").casefold() != "paynow",
+        }
+        self.state.set(FX_HOLD_KEY, json.dumps(payload))
+
+    def complete_fx_reply(self, text: str) -> str | None:
+        raw = self.state.get(FX_HOLD_KEY)
+        if not raw:
+            return None
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        cleaned = " ".join((text or "").strip().split())
+        kind = payload.get("kind")
+        if kind == "yen":
+            choice = cleaned.casefold()
+            if choice not in {"jpy", "cny"}:
+                return None
+            return self._finish_fx_hold(payload, choice.upper(), None)
+        if kind == "rate":
+            typed = bare_sgd_amount(cleaned)
+            if typed is None:
+                return None
+            return self._finish_fx_hold(payload, str(payload.get("currency") or ""), typed)
+        return None
+
+    def _finish_fx_hold(self, payload: dict, currency: str, typed_sgd: Decimal | None) -> str | None:
+        try:
+            when = date.fromisoformat(str(payload.get("date") or ""))
+            original = Decimal(str(payload.get("amount") or "0"))
+        except (ValueError, InvalidOperation):
+            return None
+        code = (currency or str(payload.get("currency") or "")).upper()
+        if typed_sgd is None:
+            try:
+                estimate = estimate_sgd(
+                    original,
+                    code,
+                    when,
+                    fetch=self.fx_fetch,
+                    with_fee=bool(payload.get("with_fee", True)),
+                )
+            except (RateUnavailable, UnknownCurrency):
+                return (
+                    f"I could not get the {code} rate just now. Nothing was logged. "
+                    "Send the SGD amount instead."
+                )
+            amount = estimate.sgd
+            note = estimate.note
+            original_currency = code
+        else:
+            amount = typed_sgd
+            original_currency = str(payload.get("currency") or code)
+            note = f"{original_currency} {original:.2f} entered as SGD {typed_sgd:.2f} (estimate)"
+        try:
+            categories = tuple(self.context.categories())
+        except Exception:
+            LOGGER.exception("Could not read categories while finishing a foreign amount.")
+            return "I could not read the category list. Nothing was logged."
+        shop = str(payload.get("shop") or "")
+        logged_by = str(payload.get("logged_by") or "")
+        chosen = purchase_category(
+            "",
+            shop,
+            logged_by,
+            categories,
+            self.context.category_for,
+            getattr(self.context, "remember_category", None),
+            getattr(self.context, "expense_records", None),
+            getattr(self.context, "stop_shop_keyword", None),
+        )
+        decision = EmailDecision(
+            action="log",
+            kind="purchase",
+            amount=amount,
+            shop=shop,
+            last4=str(payload.get("last4") or ""),
+            expense_date=when,
+            category=chosen.category or "",
+            logged_by=logged_by,
+            payment_method=str(payload.get("payment_method") or ""),
+            payment_owner=str(payload.get("payment_owner") or ""),
+            payment_channel=str(payload.get("payment_channel") or ""),
+            shop_choices=chosen.choices,
+            reason=REASON_LOGGED,
+            category_source=chosen.source or "none",
+            fx_note=note,
+            original_amount=original,
+            original_currency=original_currency,
+        )
+        row = build_expense_row(decision, chat_id=self.config.chat_id, now=self._now())
+        outcome = self.writer(row)
+        self.state.set(FX_HOLD_KEY, "")
+        message_id = str(payload.get("message_id") or "")
+        if message_id:
+            self.state.set(_message_key(message_id), "logged" if outcome.logged else "asked")
+        text = outcome.text
+        if outcome.logged and decision.shop_choices:
+            text = mixed_shop_notice(text)
+            try:
+                self.state.set(shop_choice_state_key(row.entry_id), json.dumps(list(decision.shop_choices)))
+            except Exception:
+                LOGGER.exception("Could not store the shop category buttons. The purchase is still logged.")
+        return text
 
     def _authorized(self, headers: dict[str, str]) -> bool:
         if self._authorize is not None:

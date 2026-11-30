@@ -25,6 +25,9 @@ from getrichbot.email_mail import MIXED_SHOP_ASK
 from getrichbot.email_mail import email_logged_text
 from getrichbot.email_mail import entry_id_in_text
 from getrichbot.email_mail import logged_notice_entry_id
+from getrichbot.fx import estimate_sentence
+from getrichbot.fx import price_drafts
+from getrichbot.fx import rewrite_yen_sign
 from getrichbot.gmail_watch import WriteOutcome, attach_email, is_email_command
 from getrichbot.group_post import MESSAGE_FAIL, MESSAGE_SENT, deliver_group_post, group_post_key, logged_row_ids, one_attempt
 from getrichbot.shop_category import SHOP_CATEGORY_CALLBACK
@@ -269,6 +272,8 @@ class FinanceBot:
         self.payment_config_cache: CachedPaymentConfig | None = None
         self.recent_logged: list[RecentLoggedExpense] = []
         self.email_service = None
+        self.fx_fetch = None
+        self._yen_text: dict[tuple[int, int], str] = {}
         self.ai = None
         self.household_bot = None
         self._household_loop = None
@@ -397,6 +402,9 @@ class FinanceBot:
         if update.message is None or update.effective_user is None:
             return
 
+        if await self._answer_typed_yen(update):
+            return
+
         if await self.handle_plain_language_command(update):
             return
 
@@ -407,6 +415,9 @@ class FinanceBot:
             return
 
         if await self.handle_multiline_text(update, context):
+            return
+
+        if await self._answer_email_fx(update):
             return
 
         logged_by = self.settings.label_for_user(update.effective_user.id)
@@ -421,6 +432,17 @@ class FinanceBot:
             wife_label=self.settings.wife_label,
             today=datetime.now(SINGAPORE_TZ).date(),
         )
+        priced = price_drafts(
+            drafts,
+            today=datetime.now(SINGAPORE_TZ).date(),
+            fetch=self.fx_fetch,
+        )
+        if priced.message:
+            if priced.yen:
+                self._yen_text[(update.effective_chat.id, update.effective_user.id)] = update.message.text or ""
+            await update.message.reply_text(priced.message)
+            return
+        drafts = list(priced.drafts)
         if _is_card_usage_only_text(update.message.text or ""):
             if not drafts:
                 await update.message.reply_text("I saw this is card-only or claimable, but I could not find an amount.")
@@ -1441,15 +1463,13 @@ class FinanceBot:
                 if draft is None:
                     skipped_lines.append(line)
                     continue
-                shared_date_drafts.append(ExpenseDraft(
-                    raw_input=f"{lines[0]} | {draft.raw_input}",
-                    amount=draft.amount,
-                    category=draft.category,
-                    description=draft.description,
-                    confidence=draft.confidence,
-                    expense_date=shared_date,
-                    needs_date_confirmation=draft.needs_date_confirmation,
-                ))
+                shared_date_drafts.append(
+                    replace(
+                        draft,
+                        raw_input=f"{lines[0]} | {draft.raw_input}",
+                        expense_date=shared_date,
+                    )
+                )
             await self._log_multiline_drafts(update, logged_by, shared_date_drafts, skipped_lines)
             return True
 
@@ -1475,15 +1495,7 @@ class FinanceBot:
 
         if line_drafts and all(draft is not None for draft in line_drafts):
             today_line_drafts = [
-                ExpenseDraft(
-                    raw_input=draft.raw_input,
-                    amount=draft.amount,
-                    category=draft.category,
-                    description=draft.description,
-                    confidence=draft.confidence,
-                    expense_date=today,
-                    needs_date_confirmation=draft.needs_date_confirmation,
-                )
+                replace(draft, expense_date=today)
                 for draft in line_drafts
                 if draft is not None
             ]
@@ -1499,6 +1511,13 @@ class FinanceBot:
         drafts: list[ExpenseDraft],
         skipped_lines: list[str] | None = None,
     ) -> None:
+        priced = price_drafts(drafts, today=datetime.now(SINGAPORE_TZ).date(), fetch=self.fx_fetch)
+        if priced.message:
+            if priced.yen and update.effective_user is not None and update.effective_chat is not None:
+                self._yen_text[(update.effective_chat.id, update.effective_user.id)] = update.message.text or ""
+            await update.message.reply_text(priced.message)
+            return
+        drafts = list(priced.drafts)
         if self._payment_tracking_enabled():
             payment_ids: list[str] = []
             pending_ids: list[str] = []
@@ -3495,15 +3514,7 @@ class FinanceBot:
     ) -> ExpenseRow:
         draft = pending.draft
         if date_override is not None:
-            draft = ExpenseDraft(
-                raw_input=draft.raw_input,
-                amount=draft.amount,
-                category=draft.category,
-                description=draft.description,
-                confidence=draft.confidence,
-                expense_date=date_override,
-                needs_date_confirmation=False,
-            )
+            draft = replace(draft, expense_date=date_override, needs_date_confirmation=False)
         return ExpenseRow(
             entry_id=uuid.uuid4().hex[:6],
             timestamp=self._row_timestamp(draft),
@@ -3618,22 +3629,60 @@ class FinanceBot:
         ids = list(entry_ids) if entry_ids is not None else logged_row_ids(text)
         self.store_group_marks(ids, mark)
 
+    async def _answer_typed_yen(self, update: Update) -> bool:
+        if update.effective_chat is None or update.effective_user is None or update.message is None:
+            return False
+        key = (update.effective_chat.id, update.effective_user.id)
+        pending = self._yen_text.get(key)
+        if not pending:
+            return False
+        choice = " ".join((update.message.text or "").strip().split()).casefold()
+        if choice == "cancel":
+            self._yen_text.pop(key, None)
+            await update.message.reply_text("Nothing was logged.")
+            return True
+        if choice not in {"jpy", "cny"}:
+            return False
+        self._yen_text.pop(key, None)
+        update.message.text = rewrite_yen_sign(pending, choice.upper())
+        return False
+
+    async def _answer_email_fx(self, update: Update) -> bool:
+        service = self.email_service
+        if service is None or update.message is None or update.effective_chat is None:
+            return False
+        reply = service.complete_fx_reply(update.message.text or "")
+        if reply is None:
+            return False
+        await self._post_group_notice(
+            lambda: update.message.reply_text(reply),
+            reply,
+            update.effective_chat.id,
+        )
+        return True
+
     def _logged_line(self, row: ExpenseRow) -> str:
         if row.transaction_type.lower() == "income":
-            return f"Logged income ${row.amount:.2f} to {row.category} - {self._human_date(row.timestamp.date())} [{row.entry_id}]"
+            line = f"Logged income ${row.amount:.2f} to {row.category} - {self._human_date(row.timestamp.date())} [{row.entry_id}]"
+            note = estimate_sentence(row.description)
+            return f"{line}\n{note}" if note else line
         payment = f" via {row.payment_method}" if row.payment_method else ""
         if row.payment_method and row.payment_channel and row.payment_channel.casefold() != "all":
             payment = f" via {row.payment_method} ({row.payment_channel})"
-        return f"Logged ${row.amount:.2f} to {row.category} - {self._human_date(row.timestamp.date())}{payment} [{row.entry_id}]"
+        line = f"Logged ${row.amount:.2f} to {row.category} - {self._human_date(row.timestamp.date())}{payment} [{row.entry_id}]"
+        note = estimate_sentence(row.description)
+        return f"{line}\n{note}" if note else line
 
     def _card_usage_logged_line(self, row: CardUsageRow) -> str:
         payment = row.payment_method
         if row.payment_channel and row.payment_channel.casefold() != "all":
             payment = f"{payment} ({row.payment_channel})"
-        return (
+        line = (
             f"Tracked ${row.amount:.2f} on {payment} - "
             f"{self._human_date(row.timestamp.date())} - card limit only, not added to expenses [{row.entry_id}]"
         )
+        note = estimate_sentence(row.description)
+        return f"{line}\n{note}" if note else line
 
     def _human_date(self, value) -> str:
         return value.strftime("%-d %B %Y")

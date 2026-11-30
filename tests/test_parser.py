@@ -247,6 +247,50 @@ class TestParser(unittest.TestCase):
         self.assertFalse(ambiguous)
         self.assertEqual(parsed, date(2026, 5, 19))
 
+    def test_currency_words_are_not_left_in_the_description(self):
+        samples = (
+            ("lunch 20 USD", "lunch", "USD", Decimal("20")),
+            ("MYR 45 grab", "grab", "MYR", Decimal("45")),
+            ("lunch US$20", "lunch", "USD", Decimal("20")),
+            ("HK$100 taxi", "taxi", "HKD", Decimal("100")),
+            ("A$30.00 coffee", "coffee", "AUD", Decimal("30.00")),
+            ("NT$50 snack", "snack", "TWD", Decimal("50")),
+            ("EUR 9.99 book", "book", "EUR", Decimal("9.99")),
+            ("JPY 1,200 ramen", "ramen", "JPY", Decimal("1200")),
+            ("1200 yen ramen", "ramen", "JPY", Decimal("1200")),
+            ("50 baht lunch", "lunch", "THB", Decimal("50")),
+            ("45 ringgit grab", "grab", "MYR", Decimal("45")),
+            ("€9.99 book", "book", "EUR", Decimal("9.99")),
+            ("£10 book", "book", "GBP", Decimal("10")),
+            ("RM45 grab", "grab", "MYR", Decimal("45")),
+            ("lunch $20", "lunch", "SGD", Decimal("20")),
+            ("lunch S$20", "lunch", "SGD", Decimal("20")),
+            ("lunch SGD 20", "lunch", "SGD", Decimal("20")),
+        )
+        for text, description, currency, amount in samples:
+            draft = parse_expense(text, "Me", "Me", "My wife", today=date(2026, 11, 27))
+            self.assertIsNotNone(draft, text)
+            self.assertEqual(draft.description, description, text)
+            self.assertEqual(draft.currency, currency, text)
+            self.assertEqual(draft.amount, amount, text)
+            self.assertEqual(draft.money_problem, "", text)
+
+    def test_yen_sign_and_unknown_code_are_not_an_amount_to_log(self):
+        yen = parse_expense("lunch ¥1200", "Me", "Me", "My wife", today=date(2026, 11, 27))
+        unknown = parse_expense("lunch 20 XYZ", "Me", "Me", "My wife", today=date(2026, 11, 27))
+        rejected = parse_expense("lunch USD 0", "Me", "Me", "My wife", today=date(2026, 11, 27))
+        negative = parse_expense("lunch -20 USD", "Me", "Me", "My wife", today=date(2026, 11, 27))
+        self.assertEqual(yen.money_problem, "yen")
+        self.assertEqual(unknown.money_problem, "unknown")
+        self.assertEqual(unknown.money_token, "XYZ")
+        self.assertEqual(rejected.money_problem, "rejected")
+        self.assertEqual(negative.money_problem, "rejected")
+
+    def test_plain_dollars_stay_sgd_and_a_shop_code_is_not_guessed(self):
+        draft = parse_expense("grab45", "Me", "Me", "My wife", today=date(2026, 11, 27))
+        self.assertEqual(draft.currency, "SGD")
+        self.assertEqual(draft.amount, Decimal("45"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import time
@@ -7,6 +8,8 @@ import unittest
 from datetime import date
 from datetime import datetime
 from decimal import Decimal
+
+from google.auth.exceptions import RefreshError
 from googleapiclient.errors import HttpError
 
 from getrichbot import categories as category_lists
@@ -16,6 +19,8 @@ from getrichbot.email_mail import INCOME_MISC
 from getrichbot.email_mail import email_logged_text
 from getrichbot.gmail_api import GmailApiMailbox
 from getrichbot.gmail_watch import BACKLOG_KEY
+from getrichbot.gmail_watch import GMAIL_STOPPED_KEY
+from getrichbot.gmail_watch import GMAIL_STOPPED_TEXT
 from getrichbot.gmail_watch import HISTORY_KEY
 from getrichbot.gmail_watch import BotEmailContext
 from getrichbot.gmail_watch import EmailService
@@ -687,6 +692,262 @@ class EmailWatchTests(unittest.TestCase):
         self.assertTrue(any("pile was not logged" in reply.casefold() for reply in replies))
         self.assertEqual(state.get(BACKLOG_KEY), "one,two")
         self.assertEqual(writer.rows, [])
+
+
+class _SignInMailbox(FakeMailbox):
+    def __init__(self):
+        super().__init__()
+        self.reject_reads = False
+        self.reject_stop = False
+        self.reject_fetch = False
+
+    def watch(self, topic: str) -> str:
+        self.watch_calls += 1
+        self.topic = topic
+        if self.reject_reads:
+            raise RefreshError("rejected")
+        return self.next_history
+
+    def stop(self) -> None:
+        self.stop_calls += 1
+        if self.reject_stop:
+            raise RefreshError("rejected")
+
+    def added_since(self, start_history_id: str):
+        self.history_calls += 1
+        self.start_history = start_history_id
+        if self.reject_reads:
+            raise RefreshError("rejected")
+        return list(self.added), self.next_history
+
+    def recent_ids(self, limit: int = 20):
+        self.recent_calls += 1
+        if self.reject_reads:
+            raise RefreshError("rejected")
+        return list(self.recent)
+
+    def fetch(self, message_id: str):
+        self.fetch_calls += 1
+        if self.reject_reads or self.reject_fetch:
+            raise RefreshError("rejected")
+        return self.messages[message_id]
+
+
+def _signed_in_service(mailbox=None, state=None):
+    mailbox = mailbox or _SignInMailbox()
+    state = state or MemoryState()
+    writer = FakeWriter()
+    service = EmailService(
+        active_settings(),
+        mailbox,
+        state,
+        Context(config_with(), ("Food", INCOME_MISC)),
+        writer.write,
+        authorize=lambda _headers: True,
+        now=lambda: datetime(2026, 10, 5, 9, 0, tzinfo=SINGAPORE),
+    )
+    sent = []
+    service._notify = sent.append
+    service._notifier_bound = True
+    return service, mailbox, state, writer, sent
+
+
+class GmailSignInNoticeTests(unittest.TestCase):
+    def test_rejected_sign_in_sends_one_notice_and_a_restart_does_not_repeat_it(self):
+        mailbox = _SignInMailbox()
+        mailbox.reject_reads = True
+        service, mailbox, state, writer, sent = _signed_in_service(mailbox)
+        state.set(HISTORY_KEY, "100")
+
+        statuses = [service.handle_http("POST", {}, _push_body("200"))[0] for _ in range(3)]
+
+        self.assertEqual(statuses, [500, 500, 500])
+        self.assertEqual(sent, [GMAIL_STOPPED_TEXT])
+        self.assertEqual(state.get(GMAIL_STOPPED_KEY), "yes")
+        self.assertEqual(writer.rows, [])
+        self.assertNotIn("sheet", GMAIL_STOPPED_TEXT.casefold())
+
+        restarted, _mailbox, _state, restarted_writer, restarted_sent = _signed_in_service(mailbox, state)
+        restarted_statuses = [restarted.handle_http("POST", {}, _push_body("200"))[0] for _ in range(2)]
+
+        self.assertEqual(restarted_statuses, [500, 500])
+        self.assertEqual(restarted_sent, [])
+        self.assertEqual(restarted_writer.rows, [])
+        self.assertEqual(state.get(GMAIL_STOPPED_KEY), "yes")
+
+    def test_successful_read_clears_the_marker_and_the_next_rejection_sends_again(self):
+        mailbox = _SignInMailbox()
+        mailbox.reject_reads = True
+        service, mailbox, state, _writer, sent = _signed_in_service(mailbox)
+        state.set(HISTORY_KEY, "100")
+        service.handle_http("POST", {}, _push_body("200"))
+        self.assertEqual(sent, [GMAIL_STOPPED_TEXT])
+
+        mailbox.reject_reads = False
+        status, payload = service.handle_http("POST", {}, _push_body("200"))
+
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(state.get(GMAIL_STOPPED_KEY), "")
+
+        mailbox.reject_reads = True
+        service.handle_http("POST", {}, _push_body("200"))
+        self.assertEqual(sent, [GMAIL_STOPPED_TEXT, GMAIL_STOPPED_TEXT])
+
+    def test_stop_does_not_clear_the_marker(self):
+        mailbox = _SignInMailbox()
+        mailbox.reject_reads = True
+        service, mailbox, state, _writer, sent = _signed_in_service(mailbox)
+        state.set(HISTORY_KEY, "100")
+        service.handle_http("POST", {}, _push_body("200"))
+
+        mailbox.reject_reads = False
+        replies = service.pause()
+
+        self.assertEqual(state.get(GMAIL_STOPPED_KEY), "yes")
+        self.assertEqual(state.get("gmail_paused"), "yes")
+        self.assertTrue(any("paused" in reply.casefold() for reply in replies))
+        self.assertEqual(sent, [GMAIL_STOPPED_TEXT])
+
+    def test_pause_rejection_saves_the_pause_and_sends_only_the_sign_in_notice(self):
+        mailbox = _SignInMailbox()
+        mailbox.reject_stop = True
+        service, _mailbox, state, _writer, sent = _signed_in_service(mailbox)
+
+        first = service.handle_command("pause email")
+        second = service.handle_command("pause email")
+
+        self.assertEqual(first, [])
+        self.assertEqual(second, [])
+        self.assertEqual(sent, [GMAIL_STOPPED_TEXT])
+        self.assertEqual(state.get("gmail_paused"), "yes")
+        self.assertEqual(state.get(GMAIL_STOPPED_KEY), "yes")
+
+    def test_opening_a_message_does_not_add_the_mail_was_not_logged_sentence(self):
+        mailbox = _SignInMailbox()
+        mailbox.reject_fetch = True
+        mailbox.added = ["buy"]
+        mailbox.messages["buy"] = (PURCHASE_SUBJECT, FOODPANDA_BODY, ("person-a@example.com",))
+        service, _mailbox, state, writer, sent = _signed_in_service(mailbox)
+        state.set(HISTORY_KEY, "100")
+
+        status, payload = service.handle_http("POST", {}, _push_body("200"))
+
+        self.assertEqual(status, 500)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(writer.rows, [])
+        self.assertEqual(sent, [GMAIL_STOPPED_TEXT])
+
+    def test_other_watch_failure_still_says_the_tap_did_not_start(self):
+        mailbox = _SignInMailbox()
+
+        def watch(topic):
+            mailbox.watch_calls += 1
+            raise RuntimeError(f"down {topic}")
+
+        mailbox.watch = watch
+        service, _mailbox, state, _writer, sent = _signed_in_service(mailbox)
+
+        replies = service.start()
+
+        self.assertTrue(any("could not start" in reply.casefold() for reply in replies))
+        self.assertEqual(sent, [])
+        self.assertIsNone(state.get(GMAIL_STOPPED_KEY))
+
+    def test_start_rejection_does_not_add_a_second_sentence(self):
+        mailbox = _SignInMailbox()
+        mailbox.reject_reads = True
+        service, _mailbox, state, _writer, sent = _signed_in_service(mailbox)
+
+        self.assertEqual(service.start(), [])
+        self.assertEqual(service.start(), [])
+        self.assertEqual(sent, [GMAIL_STOPPED_TEXT])
+        self.assertEqual(state.get(GMAIL_STOPPED_KEY), "yes")
+
+    def test_notice_waits_until_telegram_is_ready_and_a_successful_read_drops_it(self):
+        mailbox = _SignInMailbox()
+        mailbox.reject_reads = True
+        service, mailbox, state, _writer, sent = _signed_in_service(mailbox)
+        service._notifier_bound = False
+        state.set(HISTORY_KEY, "100")
+
+        service.handle_http("POST", {}, _push_body("200"))
+        service.handle_http("POST", {}, _push_body("200"))
+
+        self.assertEqual(service._queued_notices, [GMAIL_STOPPED_TEXT])
+        self.assertIsNone(state.get(GMAIL_STOPPED_KEY))
+        self.assertEqual(sent, [])
+
+        mailbox.reject_reads = False
+        status, payload = service.handle_http("POST", {}, _push_body("200"))
+
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(service._queued_notices, [])
+        self.assertEqual(sent, [])
+
+    def test_queued_notice_is_sent_once_when_telegram_becomes_ready(self):
+        mailbox = _SignInMailbox()
+        mailbox.reject_reads = True
+        service, _mailbox, state, _writer, sent = _signed_in_service(mailbox)
+        service._notifier_bound = False
+        state.set(HISTORY_KEY, "100")
+        service.handle_http("POST", {}, _push_body("200"))
+
+        async def send(text):
+            sent.append(text)
+
+        async def bind():
+            service.bind_notifier(asyncio.get_running_loop(), send)
+            for _ in range(5):
+                await asyncio.sleep(0)
+
+        asyncio.run(bind())
+        service.handle_http("POST", {}, _push_body("200"))
+
+        self.assertEqual(sent, [GMAIL_STOPPED_TEXT])
+        self.assertEqual(state.get(GMAIL_STOPPED_KEY), "yes")
+
+    def test_a_failed_send_can_be_tried_on_the_next_rejection(self):
+        mailbox = _SignInMailbox()
+        mailbox.reject_reads = True
+        service, _mailbox, state, _writer, sent = _signed_in_service(mailbox)
+        state.set(HISTORY_KEY, "100")
+
+        attempts = {"count": 0}
+
+        def notify(text):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise RuntimeError("chat down")
+            sent.append(text)
+
+        service._notify = notify
+        service.handle_http("POST", {}, _push_body("200"))
+        self.assertEqual(sent, [])
+        self.assertEqual(state.get(GMAIL_STOPPED_KEY), "")
+
+        service.handle_http("POST", {}, _push_body("200"))
+        self.assertEqual(sent, [GMAIL_STOPPED_TEXT])
+        self.assertEqual(state.get(GMAIL_STOPPED_KEY), "yes")
+
+    def test_marker_that_cannot_be_stored_does_not_send_a_storm(self):
+        class _Forgetful(MemoryState):
+            def set(self, key, value):
+                if key == GMAIL_STOPPED_KEY:
+                    raise RuntimeError("sheet down")
+                super().set(key, value)
+
+        mailbox = _SignInMailbox()
+        mailbox.reject_reads = True
+        service, _mailbox, state, _writer, sent = _signed_in_service(mailbox, _Forgetful())
+        state.set(HISTORY_KEY, "100")
+
+        statuses = [service.handle_http("POST", {}, _push_body("200"))[0] for _ in range(3)]
+
+        self.assertEqual(statuses, [500, 500, 500])
+        self.assertEqual(sent, [])
+        self.assertIsNone(state.get(GMAIL_STOPPED_KEY))
 
 
 def _http_error(status: int, reason: str) -> HttpError:

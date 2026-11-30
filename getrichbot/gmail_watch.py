@@ -12,6 +12,8 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Callable
 
+from google.auth.exceptions import RefreshError
+
 from getrichbot import categories as category_lists
 from getrichbot.email_mail import REASON_DUPLICATE
 from getrichbot.email_mail import REASON_LOGGED
@@ -47,6 +49,8 @@ HISTORY_KEY = "gmail_history_id"
 PAUSED_KEY = "gmail_paused"
 BACKLOG_KEY = "gmail_backlog_ids"
 PENDING_CHANNEL_KEY = "gmail_pending_channel"
+GMAIL_STOPPED_KEY = "gmail_reading_stopped"
+GMAIL_STOPPED_TEXT = "Gmail reading has stopped. You need to sign in again."
 _DONE = {"logged", "ignored", "asked", "skipped"}
 _DAY_SECONDS = 24 * 60 * 60
 _BACKLOG_TEXT = (
@@ -112,6 +116,49 @@ class PushNote:
     history_id: str
 
 
+class GmailReadingStopped(Exception):
+    """Raised after Google rejects the Gmail sign-in. The message is safe to show."""
+
+
+class _GmailReads:
+    """Mailbox boundary. A rejected sign-in is noted once. A successful read clears it."""
+
+    def __init__(self, mailbox, service):
+        self._mailbox = mailbox
+        self._service = service
+
+    def watch(self, topic: str) -> str:
+        return self._read(lambda: self._mailbox.watch(topic))
+
+    def stop(self) -> None:
+        return self._rejected(lambda: self._mailbox.stop())
+
+    def added_since(self, start_history_id: str):
+        return self._read(lambda: self._mailbox.added_since(start_history_id))
+
+    def recent_ids(self, limit: int = 20):
+        return self._read(lambda: self._mailbox.recent_ids(limit))
+
+    def fetch(self, message_id: str):
+        return self._read(lambda: self._mailbox.fetch(message_id))
+
+    def _read(self, call):
+        try:
+            result = call()
+        except RefreshError:
+            self._service._note_gmail_stopped()
+            raise GmailReadingStopped(GMAIL_STOPPED_TEXT) from None
+        self._service._clear_gmail_stopped()
+        return result
+
+    def _rejected(self, call):
+        try:
+            return call()
+        except RefreshError:
+            self._service._note_gmail_stopped()
+            raise GmailReadingStopped(GMAIL_STOPPED_TEXT) from None
+
+
 class EmailService:
     def __init__(
         self,
@@ -126,7 +173,7 @@ class EmailService:
         now: Callable[[], datetime] | None = None,
     ):
         self.config = config
-        self.mailbox = mailbox
+        self.mailbox = _GmailReads(mailbox, self)
         self.state = state
         self.context = context
         self.writer = writer
@@ -158,7 +205,16 @@ class EmailService:
             queued = list(self._queued_notices)
             self._queued_notices.clear()
         for text in queued:
-            notify(text)
+            if text != GMAIL_STOPPED_TEXT:
+                notify(text)
+                continue
+            if not self._remember_gmail_stopped():
+                continue
+            try:
+                notify(text)
+            except Exception:
+                self._forget_gmail_stopped()
+                LOGGER.error("The Gmail sign-in notice was not sent. Telegram keeps running.")
 
     def _tell(self, text: str) -> None:
         if not text:
@@ -169,6 +225,61 @@ class EmailService:
                 return
             notify = self._notify
         notify(text)
+
+    def _gmail_stopped_marked(self) -> bool:
+        return (self.state.get(GMAIL_STOPPED_KEY) or "") == "yes"
+
+    def _remember_gmail_stopped(self) -> bool:
+        try:
+            with self._lock:
+                if self._gmail_stopped_marked():
+                    return False
+                self.state.set(GMAIL_STOPPED_KEY, "yes")
+            return True
+        except Exception:
+            LOGGER.error("Could not remember that Gmail reading stopped.")
+            return False
+
+    def _forget_gmail_stopped(self) -> None:
+        try:
+            with self._lock:
+                if self._gmail_stopped_marked():
+                    self.state.set(GMAIL_STOPPED_KEY, "")
+        except Exception:
+            LOGGER.error("Could not clear the Gmail sign-in marker.")
+
+    def _note_gmail_stopped(self) -> None:
+        try:
+            with self._lock:
+                if self._gmail_stopped_marked():
+                    return
+                if not self._notifier_bound:
+                    if GMAIL_STOPPED_TEXT not in self._queued_notices:
+                        self._queued_notices.append(GMAIL_STOPPED_TEXT)
+                    return
+                notify = self._notify
+        except Exception:
+            LOGGER.error("Could not remember that Gmail reading stopped.")
+            return
+        if not self._remember_gmail_stopped():
+            return
+        try:
+            notify(GMAIL_STOPPED_TEXT)
+        except Exception:
+            self._forget_gmail_stopped()
+            LOGGER.error("The Gmail sign-in notice was not sent. Telegram keeps running.")
+
+    def _clear_gmail_stopped(self) -> None:
+        with self._lock:
+            self._queued_notices = [text for text in self._queued_notices if text != GMAIL_STOPPED_TEXT]
+            try:
+                marked = self._gmail_stopped_marked()
+            except Exception:
+                LOGGER.error("Could not read the Gmail sign-in marker.")
+                return
+            if not marked:
+                return
+        self._forget_gmail_stopped()
 
     def _tell_tap_failure(self, text: str) -> None:
         """Send this failure sentence once until a tap succeeds. The next tap is still tried."""
@@ -193,6 +304,10 @@ class EmailService:
             while True:
                 try:
                     ready = self.open_gmail_tap()
+                except GmailReadingStopped:
+                    LOGGER.error(GMAIL_STOPPED_TEXT)
+                    pause(retry_seconds)
+                    continue
                 except Exception:
                     LOGGER.exception(
                         "Gmail tap did not start. The page stays up and the tap will be tried again."
@@ -238,6 +353,9 @@ class EmailService:
         if not self.state.get(HISTORY_KEY):
             try:
                 history_id = self.mailbox.watch(self.config.topic)
+            except GmailReadingStopped:
+                LOGGER.error(GMAIL_STOPPED_TEXT)
+                return []
             except Exception:
                 LOGGER.exception("Gmail watch did not start. Telegram still runs.")
                 return ["Email logging is turned on, but I could not start the Gmail tap. The chat still works."]
@@ -245,6 +363,9 @@ class EmailService:
                 self.state.set(HISTORY_KEY, history_id)
             try:
                 recent = [message_id for message_id in self.mailbox.recent_ids() if _valid_id(message_id)]
+            except GmailReadingStopped:
+                LOGGER.error(GMAIL_STOPPED_TEXT)
+                recent = []
             except Exception:
                 LOGGER.exception("Could not see whether mail was already waiting.")
                 recent = []
@@ -258,6 +379,9 @@ class EmailService:
             message_ids, history_id = self.mailbox.added_since(self.state.get(HISTORY_KEY))
         except HistoryExpired:
             return self._recover_expired_history()
+        except GmailReadingStopped:
+            LOGGER.error(GMAIL_STOPPED_TEXT)
+            return self._pending_channel_reminders()
         except Exception:
             LOGGER.exception("Gmail catch-up failed. Telegram still runs.")
             self._renew_quietly()
@@ -284,6 +408,8 @@ class EmailService:
                 return
             try:
                 self.renew_watch()
+            except GmailReadingStopped:
+                LOGGER.error(GMAIL_STOPPED_TEXT)
             except Exception:
                 LOGGER.exception("Daily Gmail watch renewal failed")
 
@@ -296,6 +422,10 @@ class EmailService:
             return ["Email logging is off."]
         try:
             self.mailbox.stop()
+        except GmailReadingStopped:
+            LOGGER.error(GMAIL_STOPPED_TEXT)
+            self.state.set(PAUSED_KEY, "yes")
+            return []
         except Exception:
             LOGGER.exception("Gmail stop failed")
             self.state.set(PAUSED_KEY, "yes")
@@ -321,7 +451,13 @@ class EmailService:
         try:
             message_ids, history_id = self.mailbox.added_since(self.state.get(HISTORY_KEY) or "0")
         except HistoryExpired:
-            return ["Email logging is on again.", *self._recover_expired_history()]
+            recovered = self._recover_expired_history()
+            if not recovered:
+                return []
+            return ["Email logging is on again.", *recovered]
+        except GmailReadingStopped:
+            LOGGER.error(GMAIL_STOPPED_TEXT)
+            return []
         except Exception:
             LOGGER.exception("Gmail resume could not look for piled-up mail")
             self._renew_quietly()
@@ -354,6 +490,9 @@ class EmailService:
             for message_id in message_ids:
                 notes.extend(self._consume(message_id))
             self.state.set(BACKLOG_KEY, "")
+        except GmailReadingStopped:
+            LOGGER.error(GMAIL_STOPPED_TEXT)
+            return notes
         except Exception as exc:
             LOGGER.exception("Could not log the saved mail pile")
             notes.append(_backlog_failed_text(exc))
@@ -417,6 +556,9 @@ class EmailService:
         if lowered == "log email backlog":
             try:
                 return self.log_backlog()
+            except GmailReadingStopped:
+                LOGGER.error(GMAIL_STOPPED_TEXT)
+                return []
             except Exception as exc:
                 LOGGER.exception("Could not log the saved mail pile")
                 return [_backlog_failed_text(exc)]
@@ -441,6 +583,9 @@ class EmailService:
             if self._push_must_wait():
                 return 503, {"ok": False}
             self.process_notification(note.history_id)
+        except GmailReadingStopped:
+            LOGGER.error(GMAIL_STOPPED_TEXT)
+            return 500, {"ok": False}
         except Exception as exc:
             where = getattr(self._tap_stage, "where", "before")
             self._tell_tap_failure(_tap_failure_text(exc, where))
@@ -689,6 +834,9 @@ class EmailService:
         try:
             recent = [message_id for message_id in self.mailbox.recent_ids() if _valid_id(message_id)]
             history_id = self.mailbox.watch(self.config.topic)
+        except GmailReadingStopped:
+            LOGGER.error(GMAIL_STOPPED_TEXT)
+            return []
         except Exception:
             LOGGER.exception("Gmail history expired and the watch could not be renewed")
             return ["I lost my place in the mailbox and could not renew the tap. I have not logged old mail."]
@@ -703,6 +851,8 @@ class EmailService:
     def _renew_quietly(self) -> None:
         try:
             self.renew_watch()
+        except GmailReadingStopped:
+            LOGGER.error(GMAIL_STOPPED_TEXT)
         except Exception:
             LOGGER.exception("Gmail watch renewal failed")
 

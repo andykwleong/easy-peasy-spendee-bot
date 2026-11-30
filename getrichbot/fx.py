@@ -51,6 +51,24 @@ _ISO = frozenset(
     }
 )
 _ALIASES = {"RMB": "CNY"}
+# Typed text only. A 3-letter word outside this list stays in the description.
+_TYPED_CODES = frozenset(
+    {
+        "SGD",
+        "USD",
+        "MYR",
+        "EUR",
+        "JPY",
+        "THB",
+        "GBP",
+        "AUD",
+        "HKD",
+        "IDR",
+        "KRW",
+        "TWD",
+        "CNY",
+    }
+)
 _SYMBOLS = {
     "us$": "USD",
     "hk$": "HKD",
@@ -220,9 +238,6 @@ def price_drafts(drafts: list[ExpenseDraft], *, today: date, fetch=None) -> Pric
     for draft in drafts:
         if draft.money_problem == "yen":
             return PricedDrafts((), _YEN_QUESTION, True)
-        if draft.money_problem == "unknown":
-            token = draft.money_token or "that"
-            return PricedDrafts((), f"I do not know the currency {token}. Nothing was logged.", False)
         if draft.money_problem == "rejected":
             return PricedDrafts((), "Nothing was logged.", False)
     priced: list[ExpenseDraft] = []
@@ -241,7 +256,8 @@ def price_drafts(drafts: list[ExpenseDraft], *, today: date, fetch=None) -> Pric
                 with_fee=_fee_for_text(draft.raw_input),
             )
         except UnknownCurrency:
-            return PricedDrafts((), f"I do not know the currency {code}. Nothing was logged.", False)
+            priced.append(replace(draft, currency="SGD", money_problem="", money_token=""))
+            continue
         except RateUnavailable as exc:
             if exc.currency == "fee":
                 return PricedDrafts((), "The exchange fee setting is not a number. Nothing was logged.", False)
@@ -250,7 +266,7 @@ def price_drafts(drafts: list[ExpenseDraft], *, today: date, fetch=None) -> Pric
                 f"I could not get the {code} rate just now. Nothing was logged. Send the SGD amount instead.",
                 False,
             )
-        description = f"{draft.description} — {estimate.note}" if draft.description else estimate.note
+        description = f"{draft.description} - {estimate.note}" if draft.description else estimate.note
         raw_input = f"{draft.raw_input} ({estimate.note})"
         priced.append(
             replace(
@@ -356,13 +372,16 @@ def _http_get(url: str) -> str:
 
 
 def _next_hit(text: str, cursor: int, *, bare_numbers: bool) -> MoneyHit | None:
+    def from_code(match: re.Match[str]) -> MoneyHit | None:
+        return _from_code(match, typed=bare_numbers)
+
     patterns = (
         (_PREFIX_SYMBOL_RE, _from_symbol),
         (_PREFIX_WORD_RE, _from_word),
-        (_PREFIX_CODE_RE, _from_code),
+        (_PREFIX_CODE_RE, from_code),
         (_SUFFIX_SYMBOL_RE, _from_symbol),
         (_SUFFIX_WORD_RE, _from_word),
-        (_SUFFIX_CODE_RE, _from_code),
+        (_SUFFIX_CODE_RE, from_code),
     )
     best: tuple[int, int, MoneyHit] | None = None
     for regex, interpret in patterns:
@@ -409,8 +428,8 @@ def _from_word(match: re.Match[str]) -> MoneyHit | None:
     return _hit(kind, currency, match.group("word"), _decimal(match), match.start(), match.end())
 
 
-def _from_code(match: re.Match[str]) -> MoneyHit | None:
-    parsed = _code_kind(match.group("code"))
+def _from_code(match: re.Match[str], *, typed: bool) -> MoneyHit | None:
+    parsed = _code_kind(match.group("code"), typed=typed)
     if parsed is None:
         return None
     kind, currency = parsed
@@ -459,12 +478,16 @@ def _word_kind(word: str) -> tuple[str, str]:
     return "unknown", word
 
 
-def _code_kind(code: str) -> tuple[str, str] | None:
+def _code_kind(code: str, *, typed: bool) -> tuple[str, str] | None:
     upper = code.upper()
     if upper in _ALIASES:
-        return "money", _ALIASES[upper]
-    if upper in _ISO:
-        return "money", upper
-    if code.isupper() and code.isalpha():
+        mapped = _ALIASES[upper]
+    elif upper in _ISO:
+        mapped = upper
+    elif not typed and code.isupper() and code.isalpha():
         return "unknown", code
-    return None
+    else:
+        return None
+    if typed and mapped not in _TYPED_CODES:
+        return None
+    return "money", mapped

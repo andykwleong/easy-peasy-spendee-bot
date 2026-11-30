@@ -156,7 +156,9 @@ class RateTests(unittest.TestCase):
             self.assertEqual((hits[0].currency, hits[0].amount), expected, text)
         yen = read_money("¥1200", bare_numbers=True)
         self.assertEqual(yen[0].kind, "yen")
-        self.assertEqual(read_money("20 XYZ", bare_numbers=True)[0].kind, "unknown")
+        self.assertEqual(read_money("20 XYZ", bare_numbers=False)[0].kind, "unknown")
+        ordinary = read_money("KFC 12", bare_numbers=True)
+        self.assertEqual([(hit.kind, hit.currency, hit.amount) for hit in ordinary], [("money", "SGD", Decimal("12"))])
 
     def test_typed_messages_use_the_same_words(self):
         usd = parse_expense("lunch 20 USD on 27 Nov", "Me", "Me", "My wife", today=date(2026, 11, 30))
@@ -174,7 +176,8 @@ class RateTests(unittest.TestCase):
 
         priced = price_drafts([usd], today=date(2026, 11, 30), fetch=fetch)
         self.assertEqual(priced.drafts[0].amount, _sgd("20", "1.29"))
-        self.assertIn("USD 20.00 at 1.2900 + 3.25% fee (estimate)", priced.drafts[0].description)
+        self.assertIn("lunch on - USD 20.00 at 1.2900 + 3.25% fee (estimate)", priced.drafts[0].description)
+        self.assertNotIn("—", priced.drafts[0].description)
         clear_rate_cache()
 
         def down_fetch(_url):
@@ -188,11 +191,6 @@ class RateTests(unittest.TestCase):
         self.assertEqual(down.drafts, ())
         self.assertIn("I could not get the USD rate just now", down.message)
         self.assertIn("Nothing was logged", down.message)
-        unknown = price_drafts(
-            [ExpenseDraft("lunch 20 XYZ", Decimal("20"), None, "lunch", 0, money_problem="unknown", money_token="XYZ")],
-            today=date(2026, 11, 30),
-        )
-        self.assertIn("I do not know the currency XYZ", unknown.message)
 
 
 class TypedForeignTests(unittest.IsolatedAsyncioTestCase):

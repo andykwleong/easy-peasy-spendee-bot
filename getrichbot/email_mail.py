@@ -275,7 +275,7 @@ def build_expense_row(decision: EmailDecision, *, chat_id: int | str, now: datet
     shop_label = decision.shop or description
     raw_input = f"email: {shop_label}"[:180]
     if decision.fx_note:
-        description = f"{description} — {decision.fx_note}" if description else decision.fx_note
+        description = f"{description} - {decision.fx_note}" if description else decision.fx_note
         raw_input = f"email: {shop_label} | {decision.fx_note}"[:180]
     return ExpenseRow(
         entry_id=_entry_id(),
@@ -322,7 +322,8 @@ def _place_without_estimate(description: str) -> str:
     shop = description or ""
     note = estimate_sentence(shop)
     if note:
-        shop = shop.replace(f" — {note}", "").replace(note, "").strip(" —")
+        shop = shop.replace(f" - {note}", "").replace(note, "")
+        shop = " ".join(shop.split())
     return f" at {shop}" if shop else ""
 
 

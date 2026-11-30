@@ -275,16 +275,41 @@ class TestParser(unittest.TestCase):
             self.assertEqual(draft.amount, amount, text)
             self.assertEqual(draft.money_problem, "", text)
 
-    def test_yen_sign_and_unknown_code_are_not_an_amount_to_log(self):
+    def test_yen_sign_asks_and_zero_amounts_are_rejected(self):
         yen = parse_expense("lunch ¥1200", "Me", "Me", "My wife", today=date(2026, 11, 27))
-        unknown = parse_expense("lunch 20 XYZ", "Me", "Me", "My wife", today=date(2026, 11, 27))
         rejected = parse_expense("lunch USD 0", "Me", "Me", "My wife", today=date(2026, 11, 27))
         negative = parse_expense("lunch -20 USD", "Me", "Me", "My wife", today=date(2026, 11, 27))
         self.assertEqual(yen.money_problem, "yen")
-        self.assertEqual(unknown.money_problem, "unknown")
-        self.assertEqual(unknown.money_token, "XYZ")
         self.assertEqual(rejected.money_problem, "rejected")
         self.assertEqual(negative.money_problem, "rejected")
+
+    def test_ordinary_three_letter_words_stay_sgd(self):
+        samples = {
+            "KFC 12": Decimal("12"),
+            "MRT 2.50": Decimal("2.50"),
+            "GST 5": Decimal("5"),
+            "ATM 100": Decimal("100"),
+            "pen 2": Decimal("2"),
+            "coffee cup 5": Decimal("5"),
+            "all 30 dinner": Decimal("30"),
+            "try 10": Decimal("10"),
+            "mop 15": Decimal("15"),
+            "gel 8": Decimal("8"),
+            "usd 12": Decimal("12"),
+        }
+        for text, amount in samples.items():
+            draft = parse_expense(text, "Me", "Me", "My wife", today=date(2026, 11, 27))
+            self.assertIsNotNone(draft, text)
+            self.assertEqual(draft.money_problem, "", text)
+            self.assertEqual(draft.amount, amount, text)
+            if text == "usd 12":
+                self.assertEqual(draft.currency, "USD", text)
+                continue
+            self.assertEqual(draft.currency, "SGD", text)
+            for word in text.split():
+                if any(character.isdigit() for character in word):
+                    continue
+                self.assertIn(word, draft.description, text)
 
     def test_plain_dollars_stay_sgd_and_a_shop_code_is_not_guessed(self):
         draft = parse_expense("grab45", "Me", "Me", "My wife", today=date(2026, 11, 27))

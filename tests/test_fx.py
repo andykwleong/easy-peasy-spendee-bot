@@ -189,8 +189,11 @@ class RateTests(unittest.TestCase):
             fetch=down_fetch,
         )
         self.assertEqual(down.drafts, ())
-        self.assertIn("I could not get the USD rate just now", down.message)
-        self.assertIn("Nothing was logged", down.message)
+        self.assertEqual(
+            down.message,
+            "I could not get the USD rate just now. Nothing was logged. Send the SGD amount instead.",
+        )
+        self.assertFalse(any(item.amount == Decimal("20") and item.currency == "SGD" for item in down.drafts))
 
 
 class TypedForeignTests(unittest.IsolatedAsyncioTestCase):
@@ -230,7 +233,11 @@ class TypedForeignTests(unittest.IsolatedAsyncioTestCase):
         await bot.handle_text(update, None)
         self.assertEqual(bot.sheets.rows, [])
         self.assertEqual(bot.pending, {})
-        self.assertIn("I could not get the USD rate just now. Nothing was logged.", update.message.replies[0])
+        self.assertEqual(
+            update.message.replies,
+            ["I could not get the USD rate just now. Nothing was logged. Send the SGD amount instead."],
+        )
+        self.assertFalse(any(row.amount == Decimal("20") for row in bot.sheets.rows))
 
     async def test_yen_sign_waits_for_jpy_or_cny(self):
         bot = TestFinanceBot(Settings(), Sheets())

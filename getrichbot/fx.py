@@ -255,11 +255,8 @@ def price_drafts(drafts: list[ExpenseDraft], *, today: date, fetch=None) -> Pric
                 fetch=fetch,
                 with_fee=_fee_for_text(draft.raw_input),
             )
-        except UnknownCurrency:
-            priced.append(replace(draft, currency="SGD", money_problem="", money_token=""))
-            continue
-        except RateUnavailable as exc:
-            if exc.currency == "fee":
+        except (UnknownCurrency, RateUnavailable) as exc:
+            if isinstance(exc, RateUnavailable) and exc.currency == "fee":
                 return PricedDrafts((), "The exchange fee setting is not a number. Nothing was logged.", False)
             return PricedDrafts(
                 (),

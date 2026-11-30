@@ -13,6 +13,7 @@ from getrichbot.eval_log import CATEGORY_SOURCES
 from getrichbot.eval_log import EVAL_HEADERS
 from getrichbot.eval_log import EVAL_LOG_SHEET
 from getrichbot.eval_log import category_after_choice
+from getrichbot.eval_diagnosis import fixed_eval_cells
 from getrichbot.eval_log import handled_reversal_row_numbers
 from getrichbot.eval_log import parse_eval_rows
 from getrichbot.models import CardUsageRecord, CardUsageRow, ExpenseRecord, ExpenseRow, is_paynow_method
@@ -242,6 +243,28 @@ class SheetsClient:
             updates.append({"range": f"{EVAL_LOG_SHEET}!J{row.row_number}", "values": [[new_final]]})
         if not updates:
             return
+        self._service().spreadsheets().values().batchUpdate(
+            spreadsheetId=self.sheet_id,
+            body={"valueInputOption": "RAW", "data": updates},
+        ).execute()
+        self._note_sheet_write(EVAL_LOG_SHEET)
+
+    def mark_eval_fixed(self, message_id: str, entry_id: str) -> None:
+        """Mark one unlogged mail as handled after Approve writes its expense row.
+
+        Writes the result cell and the entry id. Category cells stay as they are.
+        A second call finds a pass row and writes nothing.
+        """
+        if not message_id or not entry_id or self._sheet_id(EVAL_LOG_SHEET) is None:
+            return
+        rows = self.get_eval_log_rows()
+        cells = fixed_eval_cells(rows, message_id, entry_id)
+        if not cells:
+            return
+        updates = [
+            {"range": f"{EVAL_LOG_SHEET}!{cell}", "values": [[value]]}
+            for cell, value in cells
+        ]
         self._service().spreadsheets().values().batchUpdate(
             spreadsheetId=self.sheet_id,
             body={"valueInputOption": "RAW", "data": updates},

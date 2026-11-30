@@ -81,6 +81,8 @@ def start_page_and_mail(
     mail_reader = getattr(email_service, "read_failed_mail", None)
     if dashboard_server is not None and mail_reader is not None:
         dashboard_server.dashboard_app.read_mail = mail_reader
+    if dashboard_server is not None:
+        dashboard_server.dashboard_app.email_service = email_service
     email_service.start_tap()
     threading.Thread(
         target=correct_saved_reversal_rows,

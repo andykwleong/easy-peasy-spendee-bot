@@ -1,0 +1,362 @@
+from __future__ import annotations
+
+import json
+import unittest
+from datetime import date
+from decimal import Decimal
+from types import SimpleNamespace
+
+from getrichbot.cards import PaymentMethod
+from getrichbot.email_mail import REASON_NO_AMOUNT
+from getrichbot.email_mail import REASON_NO_CARD
+from getrichbot.email_mail import REASON_NO_CARD_MATCH
+from getrichbot.email_mail import REASON_NO_DATE
+from getrichbot.email_mail import email_logged_text
+from getrichbot.eval_diagnosis import CODE_FIXES
+from getrichbot.eval_diagnosis import MAIL_GONE
+from getrichbot.eval_diagnosis import OPENAI_UNAVAILABLE
+from getrichbot.eval_diagnosis import cursor_prompt
+from getrichbot.eval_diagnosis import diagnose_unlogged
+from getrichbot.eval_diagnosis import diagnosis_key
+from getrichbot.eval_diagnosis import fixed_eval_cells
+from getrichbot.eval_log import parse_eval_rows
+from getrichbot.gmail_watch import WriteOutcome
+from getrichbot.shop_category import category_from_keywords
+from test_dashboard_http import app_for
+from test_dashboard_http import body_json
+from test_dashboard_http import sign_webapp
+from test_email_mail import FOODPANDA_BODY
+from test_email_mail import PURCHASE_SUBJECT
+from test_email_mail import config_with
+from test_email_mail import service_for
+
+TODAY = date(2026, 11, 30)
+HERRING = "BLUE-HERRING-SENTENCE"
+PASSING_MAIL = f"26.70 at STARBUCKS on 21 Nov 2026 card ending 1234 {HERRING}"
+
+
+def _read(**overrides) -> dict:
+    values = {
+        "what_went_wrong": "The amount rules missed this charge.",
+        "amount": "26.70",
+        "currency": "SGD",
+        "expense_date": "2026-11-21",
+        "shop": "STARBUCKS",
+        "card_last4": "1234",
+        "category": "Food",
+        "confidence": 0.8,
+    }
+    values.update(overrides)
+    return values
+
+
+def _diagnose(mail: str, read: dict, methods=None, categories=("Food", "Income - misc"), reason=REASON_NO_AMOUNT):
+    config = config_with()
+    calls = []
+
+    def ask(text, names):
+        calls.append((text, names))
+        if isinstance(read, Exception):
+            raise read
+        return read
+
+    outcome = diagnose_unlogged(
+        reason_code=reason,
+        subject="Card transaction",
+        body=mail,
+        addresses=("person-a@example.com",),
+        forwarders={"person-a@example.com": "Me"},
+        methods=tuple(config.payment_methods if methods is None else methods),
+        categories=categories,
+        channels_for=config.channel_options_for,
+        category_for=lambda shop, logged_by, body="": category_from_keywords(shop, logged_by, "Me", "My wife"),
+        today=TODAY,
+        ask_model=ask,
+    )
+    return outcome, calls
+
+
+def _two_cards():
+    return (
+        PaymentMethod("UOB One", "Me", "Credit Card", "Calendar", 1, "1234"),
+        PaymentMethod("UOB Two", "My wife", "Credit Card", "Calendar", 1, "1234"),
+    )
+
+
+class CheckTests(unittest.TestCase):
+    def test_amount_must_appear_in_the_mail(self):
+        outcome, _calls = _diagnose(
+            "Paid STARBUCKS on 21 Nov 2026 card ending 1234",
+            _read(amount="99.00"),
+        )
+        diagnosis = outcome.diagnosis
+        self.assertIsNotNone(diagnosis)
+        self.assertFalse(diagnosis.approve)
+        self.assertIn("The amount is not in the mail", diagnosis.failed_check)
+        self.assertEqual(diagnosis.what_i_will_do, "I will not log this mail.")
+
+    def test_card_must_match_exactly_one_payment_method(self):
+        missing, _calls = _diagnose(
+            "26.70 at STARBUCKS on 21 Nov 2026 card ending 9999",
+            _read(card_last4="9999"),
+        )
+        self.assertIn("exactly one Payment Method", missing.diagnosis.failed_check)
+        self.assertFalse(missing.diagnosis.approve)
+
+        shared, _calls = _diagnose(PASSING_MAIL, _read(), methods=_two_cards())
+        self.assertIn("exactly one Payment Method", shared.diagnosis.failed_check)
+        self.assertFalse(shared.diagnosis.approve)
+
+    def test_category_must_be_on_the_list(self):
+        outcome, _calls = _diagnose(PASSING_MAIL, _read(category="Spaceship"))
+        self.assertIn("not on the list", outcome.diagnosis.failed_check)
+        self.assertFalse(outcome.diagnosis.approve)
+
+    def test_date_must_parse(self):
+        outcome, _calls = _diagnose(PASSING_MAIL, _read(expense_date="not-a-date"))
+        self.assertIn("date could not be read", outcome.diagnosis.failed_check)
+        self.assertFalse(outcome.diagnosis.approve)
+
+    def test_foreign_amount_is_not_treated_as_singapore_dollars(self):
+        outcome, _calls = _diagnose(
+            "USD 20.00 at STARBUCKS on 21 Nov 2026 card ending 1234",
+            _read(amount="20.00", currency="USD"),
+        )
+        diagnosis = outcome.diagnosis
+        self.assertFalse(diagnosis.approve)
+        self.assertIn("cannot convert", diagnosis.failed_check)
+        self.assertIn("USD", diagnosis.failed_check)
+        self.assertEqual(diagnosis.proposal.sgd_amount, "")
+        self.assertNotIn("S$20.00", diagnosis.what_i_will_do)
+        self.assertEqual(diagnosis.prompt_reason, "fx_unavailable")
+
+    def test_a_proposal_that_passes_every_check_can_be_approved(self):
+        outcome, calls = _diagnose(PASSING_MAIL, _read())
+        diagnosis = outcome.diagnosis
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("person-a@example.com", calls[0][0])
+        self.assertTrue(diagnosis.approve)
+        self.assertIn("S$26.70", diagnosis.what_i_will_do)
+        self.assertIn("STARBUCKS", diagnosis.what_i_will_do)
+        self.assertIn("21 Nov", diagnosis.what_i_will_do)
+        self.assertIn("UOB Sample Visa", diagnosis.what_i_will_do)
+        self.assertIn("...1234", diagnosis.what_i_will_do)
+        self.assertIn("Food (estimate)", diagnosis.what_i_will_do)
+        stored = diagnosis.to_json()
+        self.assertNotIn(HERRING, stored)
+        self.assertNotIn('"body"', stored)
+        self.assertNotIn("4111111111111111", stored)
+
+    def test_today_rules_skip_the_model_and_keep_that_row(self):
+        outcome, calls = _diagnose(
+            FOODPANDA_BODY,
+            _read(amount="1.00"),
+            reason=REASON_NO_AMOUNT,
+        )
+        self.assertEqual(calls, [])
+        diagnosis = outcome.diagnosis
+        self.assertEqual(diagnosis.what_went_wrong, "Today's rules can read this mail.")
+        self.assertTrue(diagnosis.approve)
+        self.assertEqual(diagnosis.proposal.amount, "18.50")
+        self.assertEqual(diagnosis.proposal.category, "Food")
+        self.assertEqual(diagnosis.proposal.payment_method, "UOB Sample Visa")
+        self.assertNotIn("(estimate)", diagnosis.what_i_will_do)
+        self.assertEqual(diagnosis.prompt_reason, "")
+
+
+class PromptTests(unittest.TestCase):
+    def test_each_reason_code_names_its_file_and_hides_the_card_and_email(self):
+        mail = "Paid 4111111111111111. Write to person@example.com about SGD 26.70."
+        expected = {
+            REASON_NO_AMOUNT: "getrichbot/email_mail.py",
+            REASON_NO_DATE: "_mail_date",
+            REASON_NO_CARD: "_last4s",
+            REASON_NO_CARD_MATCH: "match_cards_by_last4",
+            "fx_unavailable": "getrichbot/fx.py",
+        }
+        self.assertEqual(set(expected), set(CODE_FIXES))
+        for reason, needle in expected.items():
+            prompt = cursor_prompt(reason, mail, "Log S$26.70 at STARBUCKS")
+            self.assertTrue(prompt.startswith("/poteto-mode"))
+            self.assertIn("andykwleong/easy-peasy-spendee-bot", prompt)
+            self.assertIn("Never push to main", prompt)
+            self.assertIn("Main auto-deploys to Railway", prompt)
+            self.assertIn(needle, prompt)
+            self.assertIn("**** **** **** 1111", prompt)
+            self.assertNotIn("4111111111111111", prompt)
+            self.assertNotIn("person@example.com", prompt)
+            self.assertIn("[email]", prompt)
+            self.assertTrue(prompt.endswith("add a regression test with this mail, run the full test suite, list your choices in the PR"))
+
+    def test_a_missing_payment_method_last_4_has_no_cursor_prompt(self):
+        outcome, _calls = _diagnose(
+            "26.70 at STARBUCKS on 21 Nov 2026 card ending 9999",
+            _read(card_last4="9999"),
+        )
+        diagnosis = outcome.diagnosis
+        self.assertIn("Last 4 column", diagnosis.data_fix)
+        self.assertIn("9999", diagnosis.data_fix)
+        self.assertEqual(diagnosis.prompt_reason, "")
+        self.assertFalse(diagnosis.approve)
+        self.assertEqual(cursor_prompt(diagnosis.prompt_reason, PASSING_MAIL, diagnosis.what_i_will_do), "")
+
+
+class ApprovalTests(unittest.TestCase):
+    def _ready(self, write=None):
+        service, mailbox, state, writer = service_for(config_with())
+        service.diagnosis_enabled = True
+        service.ask_model = lambda text, categories: _read()
+        mailbox.messages["mail-1"] = ("Card transaction", PASSING_MAIL, ("person-a@example.com",))
+        if write is not None:
+            service.writer = write
+        opened = service.open_unlogged("mail-1")
+        self.assertTrue(opened["ok"])
+        self.assertTrue(opened["diagnosis"]["approve"])
+        self.assertIn("/poteto-mode", opened["cursor_prompt"])
+        self.assertNotIn(HERRING, state.values[diagnosis_key("mail-1")])
+        return service, mailbox, state, writer
+
+    def test_approve_writes_one_row_and_a_second_tap_does_not(self):
+        service, _mailbox, _state, writer = self._ready()
+        marks = []
+        service.mark_eval = lambda message_id, entry_id: marks.append((message_id, entry_id))
+
+        def logging_writer(row):
+            writer.rows.append(row)
+            return WriteOutcome(logged=True, text=email_logged_text(row))
+
+        service.writer = logging_writer
+        first = service.approve_diagnosis("mail-1")
+        second = service.approve_diagnosis("mail-1")
+        self.assertTrue(first.logged)
+        self.assertEqual(len(writer.rows), 1)
+        self.assertEqual(writer.rows[0].amount, Decimal("26.70"))
+        self.assertEqual(writer.rows[0].category, "Food")
+        self.assertEqual(writer.rows[0].payment_method, "UOB Sample Visa")
+        self.assertEqual(writer.rows[0].logged_by, "Me")
+        self.assertFalse(second.logged)
+        self.assertIn("Already approved", second.message)
+        self.assertEqual(len(writer.rows), 1)
+        self.assertEqual(len(service._queued_notices), 1)
+        self.assertIn("Logged", service._queued_notices[0])
+        self.assertEqual(len(marks), 2)
+
+    def test_a_row_already_on_the_sheet_is_not_written_again(self):
+        service, _mailbox, state, writer = self._ready()
+        stored = json.loads(state.values[diagnosis_key("mail-1")])
+        stored["proposal"]["entry_id"] = "abc123"
+        state.values[diagnosis_key("mail-1")] = json.dumps(stored)
+        service.context.expense_records = lambda: [SimpleNamespace(entry_id="abc123")]
+        result = service.approve_diagnosis("mail-1")
+        self.assertTrue(result.ok)
+        self.assertFalse(result.logged)
+        self.assertEqual(writer.rows, [])
+        self.assertIn("approved", state.values[diagnosis_key("mail-1")])
+
+    def test_dismiss_records_the_choice_and_does_not_log(self):
+        service, _mailbox, state, writer = self._ready()
+        first = service.dismiss_diagnosis("mail-1")
+        second = service.dismiss_diagnosis("mail-1")
+        self.assertTrue(first.ok)
+        self.assertIn("Dismissed", first.message)
+        self.assertEqual(writer.rows, [])
+        self.assertIn('"dismissed"', state.values[diagnosis_key("mail-1")])
+        self.assertTrue(second.ok)
+        self.assertIn("Already dismissed", second.message)
+        self.assertEqual(writer.rows, [])
+
+    def test_a_failed_model_call_does_not_log_or_offer_approve(self):
+        service, mailbox, state, writer = service_for(config_with())
+        service.diagnosis_enabled = True
+
+        def blow(text, categories):
+            raise RuntimeError("model down")
+
+        service.ask_model = blow
+        mailbox.messages["mail-1"] = (
+            "Card transaction",
+            "Paid STARBUCKS on 21 Nov 2026 card ending 1234",
+            ("person-a@example.com",),
+        )
+        opened = service.open_unlogged("mail-1")
+        self.assertTrue(opened["ok"])
+        self.assertEqual(opened["diagnosis"]["what_went_wrong"], OPENAI_UNAVAILABLE)
+        self.assertFalse(opened["diagnosis"]["approve"])
+        self.assertNotIn(diagnosis_key("mail-1"), state.values)
+        self.assertEqual(writer.rows, [])
+        self.assertFalse(service.approve_diagnosis("mail-1").ok)
+
+    def test_a_missing_gmail_message_does_not_log_an_amount(self):
+        service, mailbox, _state, writer = self._ready()
+        mailbox.messages.pop("mail-1")
+        result = service.approve_diagnosis("mail-1")
+        self.assertFalse(result.ok)
+        self.assertEqual(result.message, MAIL_GONE)
+        self.assertEqual(writer.rows, [])
+        opened = service.open_unlogged("mail-1")
+        self.assertFalse(opened["ok"])
+        self.assertEqual(opened["message"], MAIL_GONE)
+
+    def test_eval_log_mark_changes_only_the_result_and_entry_id(self):
+        raw = [["2026-11-21", "mail-1", "Bank", "A charge", "fail", "no_amount", "", "", "", ""]]
+        cells = fixed_eval_cells(raw, "mail-1", "abc123")
+        self.assertEqual(cells, [("E2", "pass"), ("G2", "abc123")])
+        self.assertEqual(parse_eval_rows(raw)[0].result, "fail")
+
+
+class DashboardDiagnosisTests(unittest.TestCase):
+    def test_the_eval_row_has_a_copy_button(self):
+        app, _sheets = app_for()
+        status, _, payload = app.handle("GET", "/dashboard.js", {}, b"", secure=False)
+        script = payload.decode()
+        self.assertEqual(status, 200)
+        self.assertIn('el("button", "ghost eval-copy", "Copy")', script)
+        self.assertIn("navigator.clipboard.writeText", script)
+        self.assertIn("Copied", script)
+        self.assertIn("What went wrong", script)
+        self.assertIn("What I will do", script)
+        self.assertIn("Why it failed", script)
+        self.assertIn("Fix it in Cursor", script)
+        self.assertIn('el("button", "primary", "Approve")', script)
+        self.assertIn('el("button", "ghost", "Dismiss")', script)
+
+    def test_the_page_approves_one_row_and_a_second_tap_does_not(self):
+        sheets = app_for()[1]
+        sheets.get_eval_log_rows = lambda: [[
+            "2026-11-21",
+            "mail-1",
+            "Bank",
+            "A charge",
+            "fail",
+            "no_amount",
+            "",
+            "",
+            "",
+            "",
+        ]]
+        app, _sheets = app_for(sheets)
+        service, mailbox, _state, writer = service_for(config_with())
+        service.diagnosis_enabled = True
+        service.ask_model = lambda text, categories: _read()
+        mailbox.messages["mail-1"] = ("Card transaction", PASSING_MAIL, ("person-a@example.com",))
+        app.email_service = service
+        headers = {"X-Telegram-Init-Data": sign_webapp(111), "Content-Type": "application/json"}
+        status, _, payload = app.handle("GET", "/api/dashboard/eval-mail?id=mail-1", headers, b"", secure=True)
+        opened = body_json(payload)
+        self.assertEqual(status, 200)
+        self.assertTrue(opened["diagnosis"]["approve"])
+        self.assertNotIn("4111111111111111", json.dumps(opened))
+
+        def logging_writer(row):
+            writer.rows.append(row)
+            return WriteOutcome(logged=True, text=email_logged_text(row))
+
+        service.writer = logging_writer
+        body = json.dumps({"id": "mail-1", "action": "approve", "scope": "both", "cards": "mine"}).encode()
+        first_status, _, first_payload = app.handle("POST", "/api/dashboard/eval-diagnosis", headers, body, secure=True)
+        second_status, _, second_payload = app.handle("POST", "/api/dashboard/eval-diagnosis", headers, body, secure=True)
+        self.assertEqual(first_status, 200)
+        self.assertTrue(body_json(first_payload)["ok"])
+        self.assertEqual(second_status, 200)
+        self.assertIn("Already approved", body_json(second_payload)["message"])
+        self.assertEqual(len(writer.rows), 1)

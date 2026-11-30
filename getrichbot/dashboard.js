@@ -35,6 +35,10 @@ const state = {
   evalOpenId: "",
   evalOpenText: "",
   evalOpenError: "",
+  evalOpenDiagnosis: null,
+  evalOpenPrompt: "",
+  evalActionError: "",
+  evalBusy: "",
   evalOpenGroup: "",
   recentQuery: "",
   pickedMonth: "",
@@ -1307,6 +1311,9 @@ function evalPeriodChip(id, label, period) {
     state.evalOpenId = "";
     state.evalOpenText = "";
     state.evalOpenError = "";
+    state.evalOpenDiagnosis = null;
+    state.evalOpenPrompt = "";
+    state.evalActionError = "";
     state.evalOpenGroup = "";
     render();
   });
@@ -1386,19 +1393,28 @@ function renderEmailEval(info, period) {
 
 function renderFailedMail(row) {
   const open = state.evalOpenId === row.message_id;
-  const item = el("button", "eval-card" + (open ? " open" : ""));
-  item.type = "button";
-  item.setAttribute("aria-expanded", String(open));
-  item.addEventListener("click", () => toggleFailedMail(row.message_id));
-  const top = el("div", "eval-card-top");
+  const item = el("div", "eval-card" + (open ? " open" : ""));
+  const top = el("button", "eval-card-top");
+  top.type = "button";
+  top.setAttribute("aria-expanded", String(open));
+  top.addEventListener("click", () => toggleFailedMail(row.message_id));
   const titles = el("div");
   titles.append(el("p", "eval-card-title", row.subject || "(no subject)"));
   titles.append(el("p", "sub", shortDate(row.date) + " · " + (row.sender || "Unknown sender")));
   top.append(titles);
   top.append(el("p", "sub eval-card-aside", row.reason || "Not logged"));
   item.append(top);
-  if (open) item.append(failedMailBody());
+  if (open) item.append(failedMailDetail(row));
   return item;
+}
+
+function failedMailDetail(row) {
+  const detail = el("div", "eval-detail");
+  detail.append(failedMailBody());
+  const diagnosis = state.evalOpenDiagnosis || row.diagnosis || null;
+  if (diagnosis) detail.append(evalDiagnosisBlock(row, diagnosis));
+  if (state.evalActionError) detail.append(el("p", "sub", state.evalActionError));
+  return detail;
 }
 
 function failedMailBody() {
@@ -1409,17 +1425,128 @@ function failedMailBody() {
   return note;
 }
 
+function evalDiagnosisBlock(row, diagnosis) {
+  const block = el("div", "eval-diagnosis");
+  block.append(el("p", "eval-label", "What went wrong"));
+  block.append(el("p", "", diagnosis.what_went_wrong || "I could not check this mail just now."));
+  block.append(el("p", "eval-label", "What I will do"));
+  block.append(el("p", "", diagnosis.what_i_will_do || "I will not log this mail."));
+  block.append(el("p", "eval-label", "Why it failed"));
+  block.append(el("p", "", diagnosis.why_it_failed || diagnosis.failed_check || "This mail was not logged."));
+  if (diagnosis.failed_check) block.append(el("p", "sub", diagnosis.failed_check));
+  if (diagnosis.data_fix) {
+    block.append(el("p", "", diagnosis.data_fix));
+  } else if (state.evalOpenPrompt) {
+    block.append(el("p", "eval-label", "Fix it in Cursor"));
+    const box = el("textarea", "eval-prompt");
+    box.readOnly = true;
+    box.value = state.evalOpenPrompt;
+    const copy = el("button", "ghost eval-copy", "Copy");
+    copy.type = "button";
+    copy.addEventListener("click", () => copyEvalPrompt(copy, box));
+    block.append(box, copy);
+  }
+  const status = diagnosis.status || "";
+  if (status === "dismissed") {
+    block.append(el("p", "", "Dismissed. I did not log this mail."));
+    return block;
+  }
+  if (status === "approved") {
+    block.append(el("p", "", "Already approved. I did not log it again."));
+    return block;
+  }
+  if (status !== "proposed") return block;
+  const actions = el("div", "eval-actions");
+  if (diagnosis.approve) {
+    const approve = el("button", "primary", "Approve");
+    approve.type = "button";
+    approve.disabled = state.evalBusy === row.message_id;
+    approve.addEventListener("click", () => settleEval(row.message_id, "approve"));
+    actions.append(approve);
+  }
+  const dismiss = el("button", "ghost", "Dismiss");
+  dismiss.type = "button";
+  dismiss.disabled = state.evalBusy === row.message_id;
+  dismiss.addEventListener("click", () => settleEval(row.message_id, "dismiss"));
+  actions.append(dismiss);
+  block.append(actions);
+  return block;
+}
+
+function copyEvalPrompt(button, box) {
+  const text = box.value || "";
+  const markCopied = () => {
+    button.textContent = "Copied";
+  };
+  const selectText = () => {
+    box.focus();
+    box.select();
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(markCopied).catch(selectText);
+  } else {
+    selectText();
+  }
+}
+
+function settleEval(messageId, action) {
+  if (state.evalBusy) return;
+  state.evalBusy = messageId;
+  state.evalActionError = "";
+  render();
+  const headers = { "Content-Type": "application/json" };
+  if (telegramInitData() && !state.loggedOut) headers["X-Telegram-Init-Data"] = telegramInitData();
+  fetch("/api/dashboard/eval-diagnosis", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: headers,
+    body: JSON.stringify({
+      id: messageId,
+      action: action,
+      scope: state.scope,
+      cards: state.cards,
+      missing: state.missingCategory
+    })
+  }).then((response) => response.json().catch(() => ({ ok: false }))).then((body) => {
+    state.evalBusy = "";
+    if (!body || !body.ok) {
+      state.evalActionError = (body && body.message) || "I could not update that mail. I did not log it.";
+      render();
+      return;
+    }
+    if (body.agent_eval) {
+      state.payload = body;
+      state.evalOpenId = "";
+      state.evalOpenText = "";
+      state.evalOpenDiagnosis = null;
+      state.evalOpenPrompt = "";
+    }
+    state.message = body.message || "";
+    render();
+  }).catch(() => {
+    state.evalBusy = "";
+    state.evalActionError = "I could not update that mail. I did not log it.";
+    render();
+  });
+}
+
 function toggleFailedMail(messageId) {
   if (state.evalOpenId === messageId) {
     state.evalOpenId = "";
     state.evalOpenText = "";
     state.evalOpenError = "";
+    state.evalOpenDiagnosis = null;
+    state.evalOpenPrompt = "";
+    state.evalActionError = "";
     render();
     return;
   }
   state.evalOpenId = messageId;
   state.evalOpenText = "";
   state.evalOpenError = "";
+  state.evalOpenDiagnosis = null;
+  state.evalOpenPrompt = "";
+  state.evalActionError = "";
   render();
   const headers = telegramInitData() && !state.loggedOut ? { "X-Telegram-Init-Data": telegramInitData() } : {};
   fetch("/api/dashboard/eval-mail?id=" + encodeURIComponent(messageId), {
@@ -1428,7 +1555,11 @@ function toggleFailedMail(messageId) {
   }).then((response) => response.json().catch(() => ({ ok: false }))).then((body) => {
     if (state.evalOpenId !== messageId) return;
     if (!body || !body.ok) state.evalOpenError = (body && body.message) || "I could not read that mail.";
-    else state.evalOpenText = body.body || "That mail had no text.";
+    else {
+      state.evalOpenText = body.body || "That mail had no text.";
+      state.evalOpenDiagnosis = body.diagnosis || null;
+      state.evalOpenPrompt = body.cursor_prompt || "";
+    }
     render();
   }).catch(() => {
     if (state.evalOpenId !== messageId) return;

@@ -1,0 +1,798 @@
+"""Why an unlogged bank mail failed, and the one row Approve may write.
+
+The record lives in Bot State under ``eval_diagnosis:`` plus the Gmail message
+id. It does not contain the mail body, a full card number, or an email address.
+The cursor prompt is built when the mail is open and is not stored.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from dataclasses import replace
+from datetime import date
+from decimal import Decimal
+from decimal import InvalidOperation
+
+from getrichbot.cards import PaymentMethod
+from getrichbot.email_mail import REASON_NO_AMOUNT
+from getrichbot.email_mail import REASON_NO_CARD
+from getrichbot.email_mail import REASON_NO_CARD_MATCH
+from getrichbot.email_mail import REASON_NO_DATE
+from getrichbot.email_mail import EmailDecision
+from getrichbot.email_mail import _EMAIL_RE
+from getrichbot.email_mail import _is_bank_account_payment
+from getrichbot.email_mail import _last4s
+from getrichbot.email_mail import _logged_by
+from getrichbot.email_mail import build_expense_row
+from getrichbot.email_mail import choose_channel
+from getrichbot.email_mail import decide_mail
+from getrichbot.email_mail import match_cards_by_last4
+from getrichbot.eval_log import limit_mail_text
+from getrichbot.eval_log import mask_card_digits
+from getrichbot.eval_log import parse_eval_rows
+from getrichbot.eval_log import plain_reason
+from getrichbot.eval_log import valid_message_id
+from getrichbot.models import PAYNOW_METHOD
+from getrichbot.models import ExpenseRow
+from getrichbot.parser import resolve_transaction_date
+
+try:
+    from getrichbot import fx as currency_fx
+except ImportError:
+    currency_fx = None
+
+DIAGNOSIS_PREFIX = "eval_diagnosis:"
+STATUS_PROPOSED = "proposed"
+STATUS_APPROVED = "approved"
+STATUS_DISMISSED = "dismissed"
+SOURCE_RULES = "rules"
+SOURCE_MODEL = "model"
+CAUSE_CODE = "code"
+CAUSE_DATA = "data"
+CAUSE_RULES = "rules"
+OPENAI_UNAVAILABLE = "I could not check this mail just now."
+MAIL_GONE = "That mail is no longer in Gmail. I did not log an amount."
+REPO = "andykwleong/easy-peasy-spendee-bot"
+_FOREIGN_CODE = re.compile(
+    r"\b(USD|EUR|GBP|AUD|JPY|MYR|IDR|THB|CNY|HKD|NZD|CHF|CAD)\b",
+    re.IGNORECASE,
+)
+_LOCAL_CURRENCY = {"", "SGD", "S$"}
+_NUMBER = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?")
+
+# File and function names are fixed here. The model does not choose them.
+CODE_FIXES = {
+    REASON_NO_AMOUNT: (
+        "getrichbot/email_mail.py",
+        "_AMOUNT_RE and _amounts",
+        "The amount rules did not find an amount in this mail.",
+    ),
+    REASON_NO_DATE: (
+        "getrichbot/email_mail.py",
+        "_mail_date",
+        "The date rules did not find a purchase date in this mail.",
+    ),
+    REASON_NO_CARD: (
+        "getrichbot/email_mail.py",
+        "_last4s and match_cards_by_last4, and the Payment Methods Last 4 column",
+        "The card rules did not find a last 4 in this mail.",
+    ),
+    REASON_NO_CARD_MATCH: (
+        "getrichbot/email_mail.py",
+        "_last4s and match_cards_by_last4, and the Payment Methods Last 4 column",
+        "A last 4 was found, but it does not match exactly one Payment Methods row.",
+    ),
+    "fx_unavailable": (
+        "getrichbot/fx.py",
+        "",
+        "The amount is not in Singapore dollars, and the bot cannot convert it yet.",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class Proposal:
+    amount: str
+    currency: str
+    sgd_amount: str
+    expense_date: str
+    shop: str
+    last4: str
+    category: str
+    confidence: str
+    logged_by: str
+    kind: str
+    source: str
+    entry_id: str
+    payment_method: str
+    payment_owner: str
+    payment_channel: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "amount": self.amount,
+            "currency": self.currency,
+            "sgd_amount": self.sgd_amount,
+            "date": self.expense_date,
+            "shop": self.shop,
+            "last4": self.last4,
+            "category": self.category,
+            "confidence": self.confidence,
+            "logged_by": self.logged_by,
+            "kind": self.kind,
+            "source": self.source,
+            "entry_id": self.entry_id,
+            "payment_method": self.payment_method,
+            "payment_owner": self.payment_owner,
+            "payment_channel": self.payment_channel,
+        }
+
+
+@dataclass(frozen=True)
+class Diagnosis:
+    status: str
+    reason_code: str
+    what_went_wrong: str
+    why_it_failed: str
+    what_i_will_do: str
+    approve: bool
+    failed_check: str
+    data_fix: str
+    prompt_reason: str
+    notice: str
+    told: bool
+    proposal: Proposal | None
+
+    def public(self) -> dict:
+        """Fields the Eval page can show. No mail body and no card number."""
+        return {
+            "status": self.status,
+            "what_went_wrong": self.what_went_wrong,
+            "why_it_failed": self.why_it_failed,
+            "what_i_will_do": self.what_i_will_do,
+            "approve": self.approve and self.status == STATUS_PROPOSED,
+            "failed_check": self.failed_check,
+            "data_fix": self.data_fix,
+            "prompt_reason": self.prompt_reason,
+        }
+
+    def to_json(self) -> str:
+        payload = {
+            "status": self.status,
+            "reason_code": self.reason_code,
+            "what_went_wrong": self.what_went_wrong,
+            "why_it_failed": self.why_it_failed,
+            "what_i_will_do": self.what_i_will_do,
+            "approve": self.approve,
+            "failed_check": self.failed_check,
+            "data_fix": self.data_fix,
+            "prompt_reason": self.prompt_reason,
+            "notice": self.notice,
+            "told": self.told,
+            "proposal": None if self.proposal is None else self.proposal.to_dict(),
+        }
+        return json.dumps(payload, ensure_ascii=True, sort_keys=True)
+
+
+@dataclass(frozen=True)
+class DiagnosisOutcome:
+    diagnosis: Diagnosis | None
+    notice: str
+
+
+def diagnosis_key(message_id: str) -> str:
+    return f"{DIAGNOSIS_PREFIX}{message_id}"
+
+
+def scrub_text(value: str) -> str:
+    """Drop email addresses and hide a full card number."""
+    masked = mask_card_digits(value or "")
+    return _EMAIL_RE.sub("[email]", masked)
+
+
+def why_for(reason_code: str) -> str:
+    found = CODE_FIXES.get(reason_code)
+    if found is not None:
+        return found[2]
+    text = plain_reason(reason_code)
+    if text == "Not logged":
+        return "This mail was not logged, and the saved reason is not one of the mail rules."
+    return text
+
+
+def cursor_prompt(reason_code: str, mail_text: str, expected: str) -> str:
+    """A paste-ready note. The wording comes from this template, not from the model."""
+    found = CODE_FIXES.get(reason_code)
+    if found is None:
+        return ""
+    path, function, cause = found
+    where = f"{path}, {function}" if function else path
+    fixture = scrub_text(limit_mail_text(mail_text or ""))
+    expected_line = scrub_text(expected or "Do not log a guessed amount.")
+    return "\n".join(
+        (
+            "/poteto-mode",
+            "",
+            f"Repo: {REPO}",
+            "",
+            "Open a pull request from a new branch. Never push to main. Main auto-deploys to Railway.",
+            "",
+            f"Reason code: {reason_code}",
+            f"Cause: {cause}",
+            f"Where to look: {where}",
+            "",
+            "Regression fixture (card numbers masked, email addresses removed):",
+            fixture,
+            "",
+            "Expected logged result:",
+            expected_line,
+            "",
+            "add a regression test with this mail, run the full test suite, list your choices in the PR",
+        )
+    )
+
+
+def parse_diagnosis(raw: str) -> Diagnosis | None:
+    try:
+        payload = json.loads(raw or "")
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or "body" in payload or "mail" in payload:
+        return None
+    status = str(payload.get("status") or "")
+    if status not in {STATUS_PROPOSED, STATUS_APPROVED, STATUS_DISMISSED}:
+        return None
+    proposal = _parse_proposal(payload.get("proposal"))
+    return Diagnosis(
+        status=status,
+        reason_code=scrub_text(str(payload.get("reason_code") or ""))[:80],
+        what_went_wrong=scrub_text(str(payload.get("what_went_wrong") or ""))[:500],
+        why_it_failed=scrub_text(str(payload.get("why_it_failed") or ""))[:500],
+        what_i_will_do=scrub_text(str(payload.get("what_i_will_do") or ""))[:500],
+        approve=bool(payload.get("approve")),
+        failed_check=scrub_text(str(payload.get("failed_check") or ""))[:500],
+        data_fix=scrub_text(str(payload.get("data_fix") or ""))[:500],
+        prompt_reason=str(payload.get("prompt_reason") or ""),
+        notice=scrub_text(str(payload.get("notice") or ""))[:500],
+        told=bool(payload.get("told")),
+        proposal=proposal,
+    )
+
+
+def diagnoses_by_message(rows: list[list[str]] | None) -> dict[str, dict]:
+    found: dict[str, dict] = {}
+    for row in rows or []:
+        if not row:
+            continue
+        key = str(row[0] or "")
+        if not key.startswith(DIAGNOSIS_PREFIX):
+            continue
+        message_id = key[len(DIAGNOSIS_PREFIX) :]
+        if not valid_message_id(message_id):
+            continue
+        diagnosis = parse_diagnosis(str(row[1] if len(row) > 1 else ""))
+        if diagnosis is None:
+            continue
+        found[message_id] = diagnosis.public()
+    return found
+
+
+def fixed_eval_cells(raw_rows: list[list[str]] | None, message_id: str, entry_id: str) -> list[tuple[str, str]]:
+    """Result and entry id cells for one approved mail. Category cells stay as they are."""
+    cells: list[tuple[str, str]] = []
+    for row in parse_eval_rows(raw_rows):
+        if row.message_id != message_id or row.result == "pass":
+            continue
+        cells.append((f"E{row.row_number}", "pass"))
+        cells.append((f"G{row.row_number}", entry_id))
+    return cells
+
+
+def diagnose_unlogged(
+    *,
+    reason_code: str,
+    subject: str,
+    body: str,
+    addresses: tuple[str, ...],
+    forwarders: dict[str, str],
+    methods: tuple[PaymentMethod, ...],
+    categories: tuple[str, ...],
+    channels_for,
+    category_for,
+    today: date,
+    ask_model,
+    remember_category=None,
+    expense_records=None,
+    stop_keyword=None,
+) -> DiagnosisOutcome:
+    """Re-run today's mail rules, then ask the model once if those rules still will not log."""
+    if not (body or "").strip():
+        return DiagnosisOutcome(None, MAIL_GONE)
+    masked = mask_card_digits(body)
+    try:
+        decision = decide_mail(
+            subject,
+            masked,
+            addresses,
+            forwarders=forwarders,
+            methods=methods,
+            categories=categories,
+            channels_for=channels_for,
+            category_for=category_for,
+            today=today,
+            remember_category=remember_category,
+            expense_records=expense_records,
+            stop_keyword=stop_keyword,
+        )
+    except Exception:
+        return DiagnosisOutcome(None, OPENAI_UNAVAILABLE)
+    reason_code = reason_code or decision.reason
+    if decision.action == "log":
+        return DiagnosisOutcome(
+            _from_rules(decision, reason_code, masked, methods, categories),
+            "",
+        )
+    try:
+        read = ask_model(scrub_text(masked), tuple(categories))
+    except Exception:
+        return DiagnosisOutcome(None, OPENAI_UNAVAILABLE)
+    diagnosis = _from_model(
+        read if isinstance(read, dict) else {},
+        reason_code=reason_code,
+        mail_text=masked,
+        addresses=addresses,
+        forwarders=forwarders,
+        methods=methods,
+        categories=categories,
+        channels_for=channels_for,
+        today=today,
+    )
+    return DiagnosisOutcome(diagnosis, "")
+
+
+def recheck(
+    diagnosis: Diagnosis,
+    mail_text: str,
+    methods: tuple[PaymentMethod, ...],
+    categories: tuple[str, ...],
+    channels_for,
+    today: date,
+) -> Diagnosis:
+    """Run the same checks again on the stored proposal. Does not call the model."""
+    if diagnosis.proposal is None:
+        return replace(diagnosis, approve=False, failed_check=diagnosis.failed_check or "I will not log this mail.")
+    proposal = diagnosis.proposal
+    if proposal.source == SOURCE_RULES:
+        built = _check_rules_proposal(proposal, mail_text, methods, categories)
+        sentence = "Today's rules can read this mail." if built.approve else built.failed_check
+        will_do = _will_do(built.proposal) if built.approve else "I will not log this mail."
+        built = replace(
+            built,
+            reason_code=diagnosis.reason_code,
+            what_went_wrong=sentence,
+            why_it_failed=sentence,
+            what_i_will_do=will_do,
+            prompt_reason="",
+        )
+    else:
+        built = _check_model_proposal(
+            proposal,
+            mail_text,
+            methods,
+            categories,
+            channels_for,
+            today,
+            what_went_wrong=diagnosis.what_went_wrong,
+            reason_code=diagnosis.reason_code,
+        )
+    reviewed = built.proposal
+    if reviewed is not None:
+        reviewed = replace(reviewed, entry_id=proposal.entry_id)
+    return replace(
+        built,
+        status=diagnosis.status,
+        notice=diagnosis.notice,
+        told=diagnosis.told,
+        proposal=reviewed,
+    )
+
+
+def expense_row_for(diagnosis: Diagnosis, *, chat_id: int | str, now) -> ExpenseRow | None:
+    proposal = diagnosis.proposal
+    if proposal is None or not proposal.entry_id or not proposal.sgd_amount:
+        return None
+    try:
+        amount = Decimal(proposal.sgd_amount)
+        expense_date = date.fromisoformat(proposal.expense_date)
+    except (InvalidOperation, ValueError):
+        return None
+    decision = EmailDecision(
+        action="log",
+        kind=proposal.kind or "purchase",
+        amount=amount,
+        shop=proposal.shop,
+        last4=proposal.last4,
+        expense_date=expense_date,
+        category=proposal.category,
+        logged_by=proposal.logged_by,
+        payment_method=proposal.payment_method,
+        payment_owner=proposal.payment_owner,
+        payment_channel=proposal.payment_channel,
+        description=proposal.shop,
+    )
+    return build_expense_row(decision, chat_id=chat_id, now=now, entry_id=proposal.entry_id)
+
+
+def amount_in_text(amount: Decimal, text: str) -> bool:
+    target = amount.quantize(Decimal("0.01"))
+    for match in _NUMBER.finditer(text or ""):
+        try:
+            found = Decimal(match.group(0).replace(",", ""))
+        except InvalidOperation:
+            continue
+        if found == target:
+            return True
+    return False
+
+
+def _from_rules(decision, reason_code: str, mail_text: str, methods, categories) -> Diagnosis:
+    card = _one_card(decision.last4, methods) if decision.last4 else None
+    proposal = Proposal(
+        amount=f"{decision.amount:.2f}" if decision.amount is not None else "",
+        currency="SGD",
+        sgd_amount=f"{decision.amount:.2f}" if decision.amount is not None else "",
+        expense_date=decision.expense_date.isoformat() if decision.expense_date else "",
+        shop=scrub_text(decision.shop or decision.description or ""),
+        last4=decision.last4 or "",
+        category=decision.category or "",
+        confidence="",
+        logged_by=decision.logged_by or "",
+        kind=decision.kind or "purchase",
+        source=SOURCE_RULES,
+        entry_id="",
+        payment_method=decision.payment_method or (card.name if card else ""),
+        payment_owner=decision.payment_owner or (card.owner if card else ""),
+        payment_channel=decision.payment_channel or "",
+    )
+    checked = _check_rules_proposal(proposal, mail_text, methods, categories)
+    if checked.approve:
+        sentence = "Today's rules can read this mail."
+        will_do = _will_do(checked.proposal)
+    else:
+        sentence = checked.failed_check or "Today's rules still cannot log this mail."
+        will_do = "I will not log this mail."
+    return replace(
+        checked,
+        reason_code=reason_code,
+        what_went_wrong=sentence,
+        why_it_failed=sentence,
+        what_i_will_do=will_do,
+        prompt_reason="",
+        data_fix="",
+    )
+
+
+def _from_model(
+    read: dict,
+    *,
+    reason_code: str,
+    mail_text: str,
+    addresses: tuple[str, ...],
+    forwarders: dict[str, str],
+    methods,
+    categories,
+    channels_for,
+    today: date,
+) -> Diagnosis:
+    what = scrub_text(str(read.get("what_went_wrong") or ""))[:500] or "I could not explain this mail."
+    proposal = Proposal(
+        amount=str(read.get("amount") or ""),
+        currency=str(read.get("currency") or "").strip().upper(),
+        sgd_amount="",
+        expense_date=str(read.get("expense_date") or read.get("date") or ""),
+        shop=scrub_text(str(read.get("shop") or ""))[:120],
+        last4=re.sub(r"\D", "", str(read.get("card_last4") or read.get("last4") or ""))[-4:],
+        category=str(read.get("category") or "").strip(),
+        confidence=_confidence(read.get("confidence")),
+        logged_by=_logged_by(addresses, forwarders) or "",
+        kind="purchase",
+        source=SOURCE_MODEL,
+        entry_id="",
+        payment_method="",
+        payment_owner="",
+        payment_channel="",
+    )
+    return _check_model_proposal(
+        proposal,
+        mail_text,
+        methods,
+        categories,
+        channels_for,
+        today,
+        what_went_wrong=what,
+        reason_code=reason_code,
+    )
+
+
+def _check_rules_proposal(proposal: Proposal, mail_text: str, methods, categories) -> Diagnosis:
+    failures: list[str] = []
+    amount = _decimal(proposal.sgd_amount or proposal.amount)
+    if amount is None or not amount_in_text(amount, mail_text):
+        failures.append("The amount is not in the mail, so I will not log it.")
+    parsed_date = _iso_date(proposal.expense_date)
+    if parsed_date is None:
+        failures.append("The date could not be read, so I will not log it.")
+    if proposal.category and not _canonical_category(proposal.category, categories):
+        failures.append("That category is not on the list, so I will not log it.")
+    card = _card_failure(proposal.last4, mail_text, methods, required=bool(proposal.last4 or proposal.payment_method))
+    if card and proposal.payment_method.casefold() != "paynow":
+        failures.append(card)
+    return _checked(proposal, failures, reason_code="", what_went_wrong="")
+
+
+def _check_model_proposal(
+    proposal: Proposal,
+    mail_text: str,
+    methods,
+    categories,
+    channels_for,
+    today: date,
+    *,
+    what_went_wrong: str,
+    reason_code: str,
+) -> Diagnosis:
+    failures: list[str] = []
+    data_fix = _sheet_data_fix(mail_text, methods)
+    currency, foreign = _currency(proposal.currency, mail_text)
+    amount = _decimal(proposal.amount)
+    sgd_amount = ""
+    if amount is None or not amount_in_text(amount, mail_text):
+        failures.append("The amount is not in the mail, so I will not log it.")
+    elif foreign:
+        converted = _to_sgd(amount, currency)
+        if converted is None:
+            failures.append(
+                f"This amount is in {currency}, and the bot cannot convert it to Singapore dollars, so I will not log it."
+            )
+        else:
+            sgd_amount = f"{converted:.2f}"
+    else:
+        sgd_amount = f"{amount:.2f}" if amount is not None else ""
+    parsed_date = _parse_date(proposal.expense_date, today)
+    if parsed_date is None:
+        failures.append("The date could not be read, so I will not log it.")
+    category = _canonical_category(proposal.category, categories)
+    if not category:
+        failures.append("That category is not on the list, so I will not log it.")
+    income = category.casefold().startswith("income -")
+    bank = _is_bank_account_payment(mail_text)
+    last4 = proposal.last4 if len(proposal.last4) == 4 and proposal.last4.isdigit() else ""
+    if income or bank:
+        card_problem = ""
+        card = None
+    else:
+        card_problem = _card_failure(last4, mail_text, methods, required=True)
+        if card_problem:
+            failures.append(card_problem)
+        card = _one_card(last4, methods) if not card_problem else None
+    channel = ""
+    if card is not None and channels_for is not None:
+        try:
+            channels = tuple(channels_for(card.owner, card.name))
+        except Exception:
+            channels = ()
+            failures.append("I could not read the card list, so I will not log it.")
+        else:
+            chosen = choose_channel(proposal.shop, channels)
+            channel = "" if chosen is None else chosen
+    filled = replace(
+        proposal,
+        currency=currency or "SGD",
+        sgd_amount=sgd_amount,
+        expense_date=parsed_date.isoformat() if parsed_date else "",
+        category=category,
+        last4="" if income or bank else last4,
+        payment_method="" if income else (PAYNOW_METHOD if bank else (card.name if card else "")),
+        payment_owner="" if income or bank else (card.owner if card else ""),
+        payment_channel="" if income or bank else channel,
+        shop=proposal.shop,
+    )
+    prompt_reason = ""
+    if data_fix:
+        prompt_reason = ""
+    elif foreign and _to_sgd(amount, currency) is None and amount is not None:
+        prompt_reason = "fx_unavailable"
+    elif reason_code in CODE_FIXES:
+        prompt_reason = reason_code
+    why = data_fix or (CODE_FIXES.get(prompt_reason) or ("", "", why_for(reason_code)))[2]
+    diagnosis = _checked(filled, failures, reason_code=reason_code, what_went_wrong=what_went_wrong)
+    will_do = _will_do(diagnosis.proposal) if diagnosis.approve and diagnosis.proposal else "I will not log this mail."
+    if diagnosis.approve and diagnosis.proposal and diagnosis.proposal.source == SOURCE_MODEL:
+        will_do = f"{will_do} (estimate)"
+    return replace(
+        diagnosis,
+        what_went_wrong=what_went_wrong,
+        why_it_failed=why,
+        what_i_will_do=will_do,
+        failed_check=" ".join(failures),
+        data_fix=data_fix,
+        prompt_reason="" if data_fix else prompt_reason,
+        approve=diagnosis.approve and not data_fix,
+    )
+
+
+def _checked(proposal: Proposal, failures: list[str], *, reason_code: str, what_went_wrong: str) -> Diagnosis:
+    approve = not failures and bool(proposal.sgd_amount)
+    return Diagnosis(
+        status=STATUS_PROPOSED,
+        reason_code=reason_code,
+        what_went_wrong=what_went_wrong,
+        why_it_failed="",
+        what_i_will_do="",
+        approve=approve,
+        failed_check=" ".join(failures),
+        data_fix="",
+        prompt_reason="",
+        notice="",
+        told=False,
+        proposal=proposal if proposal.amount or proposal.shop or proposal.category else None,
+    )
+
+
+def _sheet_data_fix(mail_text: str, methods) -> str:
+    found = _last4s(mask_card_digits(mail_text or ""))
+    if len(found) != 1:
+        return ""
+    last4 = found[0]
+    matches = match_cards_by_last4(last4, methods)
+    if len(matches) == 1:
+        return ""
+    if not matches:
+        return (
+            f"Last 4 {last4} is not on the Payment Methods tab. "
+            "Fill the Last 4 column for that card. This is the sheet, so there is no code change to paste into Cursor."
+        )
+    return (
+        f"Last 4 {last4} is on more than one Payment Methods row. "
+        "Leave it on one row only. This is the sheet, so there is no code change to paste into Cursor."
+    )
+
+
+def _card_failure(last4: str, mail_text: str, methods, *, required: bool) -> str:
+    if not last4:
+        if required:
+            return "The card last 4 is not in the mail, so I will not log it."
+        return ""
+    if not re.search(rf"(?<!\d){re.escape(last4)}(?!\d)", mail_text or ""):
+        return "The card last 4 is not in the mail, so I will not log it."
+    matches = match_cards_by_last4(last4, methods)
+    if len(matches) != 1:
+        return "The card last 4 does not match exactly one Payment Method, so I will not log it."
+    return ""
+
+
+def _one_card(last4: str, methods) -> PaymentMethod | None:
+    matches = match_cards_by_last4(last4, methods)
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def _currency(stated: str, mail_text: str) -> tuple[str, bool]:
+    code = (stated or "").strip().upper()
+    if code in {"S$", "SG$"}:
+        code = "SGD"
+    foreign_in_mail = _FOREIGN_CODE.search(mail_text or "")
+    if foreign_in_mail and code in _LOCAL_CURRENCY:
+        return foreign_in_mail.group(1).upper(), True
+    if code in _LOCAL_CURRENCY:
+        return "SGD", False
+    return code, True
+
+
+def _to_sgd(amount: Decimal | None, currency: str) -> Decimal | None:
+    if amount is None or currency_fx is None:
+        return None
+    convert = getattr(currency_fx, "to_sgd", None)
+    if convert is None:
+        return None
+    try:
+        result = convert(amount, currency)
+        converted = result if isinstance(result, Decimal) else Decimal(str(result))
+    except (InvalidOperation, TypeError, ValueError, ArithmeticError):
+        return None
+    if converted <= 0:
+        return None
+    return converted.quantize(Decimal("0.01"))
+
+
+def _will_do(proposal: Proposal | None) -> str:
+    if proposal is None or not proposal.sgd_amount:
+        return "I will not log this mail."
+    try:
+        when = date.fromisoformat(proposal.expense_date)
+    except ValueError:
+        return "I will not log this mail."
+    shown = when.strftime("%-d %b")
+    place = f" at {proposal.shop}" if proposal.shop else ""
+    card = ""
+    if proposal.payment_method:
+        tail = f" ...{proposal.last4}" if proposal.last4 else ""
+        card = f" to {proposal.payment_method}{tail}"
+    category = f", {proposal.category}" if proposal.category else ""
+    return f"Log S${proposal.sgd_amount}{place} on {shown}{card}{category}"
+
+
+def _canonical_category(category: str, categories) -> str:
+    cleaned = " ".join((category or "").split())
+    if not cleaned:
+        return ""
+    for name in categories:
+        if name.casefold() == cleaned.casefold():
+            return name
+    return ""
+
+
+def _parse_date(value: str, today: date) -> date | None:
+    text = " ".join((value or "").split())
+    if not text:
+        return None
+    iso = _iso_date(text[:10])
+    if iso is not None and text[:10] == iso.isoformat():
+        return iso
+    when, _span = resolve_transaction_date(text, today, include_numeric=True)
+    return when
+
+
+def _iso_date(value: str) -> date | None:
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _decimal(value: str) -> Decimal | None:
+    match = _NUMBER.search(value or "")
+    if match is None:
+        return None
+    try:
+        amount = Decimal(match.group(0).replace(",", ""))
+    except InvalidOperation:
+        return None
+    if amount <= 0:
+        return None
+    return amount.quantize(Decimal("0.01"))
+
+
+def _confidence(value) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if number < 0 or number > 1:
+        return ""
+    return f"{number:.2f}"
+
+
+def _parse_proposal(raw) -> Proposal | None:
+    if not isinstance(raw, dict):
+        return None
+    return Proposal(
+        amount=scrub_text(str(raw.get("amount") or ""))[:40],
+        currency=scrub_text(str(raw.get("currency") or ""))[:12],
+        sgd_amount=scrub_text(str(raw.get("sgd_amount") or ""))[:40],
+        expense_date=str(raw.get("date") or "")[:10],
+        shop=scrub_text(str(raw.get("shop") or ""))[:120],
+        last4=re.sub(r"\D", "", str(raw.get("last4") or ""))[:4],
+        category=scrub_text(str(raw.get("category") or ""))[:80],
+        confidence=str(raw.get("confidence") or "")[:8],
+        logged_by=scrub_text(str(raw.get("logged_by") or ""))[:80],
+        kind=str(raw.get("kind") or "purchase")[:40],
+        source=str(raw.get("source") or "")[:20],
+        entry_id=re.sub(r"[^A-Za-z0-9]", "", str(raw.get("entry_id") or ""))[:12],
+        payment_method=scrub_text(str(raw.get("payment_method") or ""))[:80],
+        payment_owner=scrub_text(str(raw.get("payment_owner") or ""))[:80],
+        payment_channel=scrub_text(str(raw.get("payment_channel") or ""))[:40],
+    )

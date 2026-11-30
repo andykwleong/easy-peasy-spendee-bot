@@ -194,12 +194,65 @@ class AIInterpreter:
         )
         return response.output_parsed
 
+    def read_unlogged_mail(self, mail_text: str, categories: tuple[str, ...]) -> dict:
+        """One structured read of a mail the rules did not log.
+
+        ``mail_text`` must already have card numbers masked and email addresses
+        removed. The model name is the one this interpreter was given.
+        """
+        names = tuple(category for category in categories if category)
+        category_text = "\n".join(f"- {category}" for category in names) or "- (none)"
+        system = (
+            "You explain one bank email that was not logged. Use only the mail text. "
+            "Do not invent an amount, a date, a shop, a card, or a category. "
+            "The category must be copied from the allowed list or left blank. "
+            "Never include an email address or a full card number. "
+            "card_last4 is only the last 4 digits."
+        )
+        user = (
+            f"Allowed categories:\n{category_text}\n\n"
+            f"Mail:\n{mail_text}"
+        )
+        response = self.client.responses.parse(
+            model=self.model,
+            input=[
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            store=False,
+            text_format=UnloggedMailRead,
+        )
+        parsed = response.output_parsed
+        if parsed is None:
+            raise RuntimeError("The model returned nothing.")
+        return {
+            "what_went_wrong": parsed.what_went_wrong,
+            "amount": parsed.amount,
+            "currency": parsed.currency,
+            "expense_date": parsed.expense_date,
+            "shop": parsed.shop,
+            "card_last4": parsed.card_last4,
+            "category": parsed.category,
+            "confidence": parsed.confidence,
+        }
+
     def transcribe_audio(self, audio_bytes: bytes, filename: str = "voice.ogg") -> str:
         response = self.client.audio.transcriptions.create(
             model="gpt-4o-mini-transcribe",
             file=(filename, audio_bytes),
         )
         return response.text.strip()
+
+
+class UnloggedMailRead(BaseModel):
+    what_went_wrong: str = Field(default="", description="Plain words. No email address and no full card number.")
+    amount: str = Field(default="", description="Amount digits as written, such as 26.70. Empty if none is visible.")
+    currency: str = Field(default="", description="SGD, USD, or another currency code. Empty if none is visible.")
+    expense_date: str = Field(default="", description="YYYY-MM-DD if a purchase date is visible. Empty if not.")
+    shop: str = Field(default="", description="Shop name. Empty if none is visible.")
+    card_last4: str = Field(default="", description="Exactly 4 digits if a card last 4 is visible. Empty if not.")
+    category: str = Field(default="", description="One allowed category, copied exactly, or empty.")
+    confidence: float = Field(default=0, ge=0, le=1)
 
 
 class ShopCategoryPick(BaseModel):

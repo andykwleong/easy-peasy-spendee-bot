@@ -20,6 +20,7 @@ from getrichbot.email_mail import REASON_REVERSAL
 from getrichbot.email_mail import REASON_SALARY
 from getrichbot.email_mail import REASON_STATEMENT
 from getrichbot.fx import clear_rate_cache
+from getrichbot.fx import estimate_sgd
 from getrichbot.email_mail import email_logged_text
 from getrichbot.eval_diagnosis import CODE_FIXES
 from getrichbot.eval_diagnosis import MAIL_GONE
@@ -251,6 +252,65 @@ class CheckTests(unittest.TestCase):
             self.assertEqual(diagnosis.failed_check, YEN_SIGN_UNCLEAR)
             self.assertEqual(diagnosis.what_went_wrong, YEN_SIGN_UNCLEAR)
             self.assertNotIn("S$", diagnosis.what_i_will_do)
+
+    def test_a_written_yen_code_is_used_and_the_amount_is_not_singapore_dollars(self):
+        clear_rate_cache()
+        methods = (PaymentMethod("Sample Visa", "Me", "Credit Card", "Calendar", 1, "4634"),)
+        mails = (
+            ("Card ending 4634. Amount: ¥1,200.00 CNY at SHANGHAI MART", "CNY"),
+            ("Card ending 4634. CNY ¥1,200.00 at SHANGHAI MART", "CNY"),
+            ("Card ending 4634. ¥1,200.00 (CNY) at SHANGHAI MART", "CNY"),
+            ("Card ending 4634. JPY ¥1,200 at SHANGHAI MART", "JPY"),
+            ("Card ending 4634. ¥1,200 JPY at SHANGHAI MART", "JPY"),
+        )
+
+        def fetch(url):
+            if "/jpy/" in url:
+                return '{"date":"2026-11-21","base":"JPY","quote":"SGD","rate":0.0091}'
+            if "/cny/" in url:
+                return '{"date":"2026-11-21","base":"CNY","quote":"SGD","rate":0.19}'
+            raise AssertionError(url)
+
+        for mail, code in mails:
+            wrong = "JPY" if code == "CNY" else "CNY"
+            expected = estimate_sgd(
+                Decimal("1200.00"),
+                code,
+                date(2026, 11, 21),
+                fetch=fetch,
+                with_fee=True,
+            )
+            for stated in ("", "SGD", wrong):
+                outcome, _calls = _diagnose(
+                    mail,
+                    _read(
+                        amount="1200.00",
+                        currency=stated,
+                        expense_date="2026-11-21",
+                        shop="SHANGHAI MART",
+                        card_last4="4634",
+                    ),
+                    methods=methods,
+                    fx_fetch=fetch,
+                )
+                diagnosis = outcome.diagnosis
+                self.assertEqual(diagnosis.proposal.currency, code, mail)
+                self.assertEqual(diagnosis.proposal.sgd_amount, f"{expected.amount:.2f}", mail)
+                self.assertNotEqual(diagnosis.proposal.sgd_amount, "1200.00", mail)
+                self.assertNotIn("S$1200.00", diagnosis.what_i_will_do)
+                self.assertTrue(diagnosis.approve, mail)
+
+    def test_both_yen_codes_show_no_approve(self):
+        mail = "Card ending 4634. ¥1,200.00 JPY CNY at SHANGHAI MART"
+        for stated in ("", "SGD", "JPY", "CNY"):
+            outcome, _calls = _diagnose(
+                mail,
+                _read(amount="1200.00", currency=stated, expense_date="2026-11-21", card_last4="4634"),
+            )
+            diagnosis = outcome.diagnosis
+            self.assertFalse(diagnosis.approve, stated)
+            self.assertEqual(diagnosis.failed_check, YEN_SIGN_UNCLEAR)
+            self.assertNotIn("S$1200.00", diagnosis.what_i_will_do)
 
 
 class PromptTests(unittest.TestCase):

@@ -51,6 +51,7 @@ CAUSE_DATA = "data"
 CAUSE_RULES = "rules"
 OPENAI_UNAVAILABLE = "I could not check this mail just now."
 MAIL_GONE = "That mail is no longer in Gmail. I did not log an amount."
+YEN_SIGN_UNCLEAR = "The mail shows a yen sign. I cannot tell JPY from CNY, so I will not log it."
 REPO = "andykwleong/easy-peasy-spendee-bot"
 DIAGNOSE_REASONS = frozenset(
     {
@@ -590,6 +591,8 @@ def _check_model_proposal(
 ) -> Diagnosis:
     failures: list[str] = []
     data_fix = _sheet_data_fix(mail_text, methods)
+    if _yen_sign_without_code(mail_text):
+        return _yen_sign_refusal(proposal, reason_code, YEN_SIGN_UNCLEAR)
     currency, foreign = _currency(proposal.currency, mail_text)
     amount = _decimal(proposal.amount)
     parsed_date = _parse_date(proposal.expense_date, today)
@@ -729,6 +732,28 @@ def _one_card(last4: str, methods) -> PaymentMethod | None:
     return matches[0]
 
 
+def _yen_sign_without_code(mail_text: str) -> bool:
+    text = mail_text or ""
+    if "¥" not in text and "￥" not in text:
+        return False
+    if re.search(r"(?<![A-Za-z])JPY(?![A-Za-z])", text, re.IGNORECASE):
+        return False
+    if re.search(r"(?<![A-Za-z])CNY(?![A-Za-z])", text, re.IGNORECASE):
+        return False
+    return True
+
+
+def _yen_sign_refusal(proposal: Proposal, reason_code: str, sentence: str) -> Diagnosis:
+    return replace(
+        _checked(proposal, [sentence], reason_code=reason_code, what_went_wrong=sentence),
+        why_it_failed=sentence,
+        what_i_will_do="I will not log this mail.",
+        failed_check=sentence,
+        approve=False,
+        prompt_reason="",
+    )
+
+
 def _currency(stated: str, mail_text: str) -> tuple[str, bool]:
     code = (stated or "").strip().upper()
     if code in {"S$", "SG$"}:
@@ -747,8 +772,6 @@ def _foreign_currency(mail_text: str) -> str:
     for hit in read_money(mail_text or "", bare_numbers=False):
         if hit.kind == "money" and hit.currency and hit.currency != "SGD":
             return hit.currency
-        if hit.kind == "yen":
-            return "JPY"
     return ""
 
 

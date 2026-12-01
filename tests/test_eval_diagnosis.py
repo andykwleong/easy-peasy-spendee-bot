@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import base64
 import json
+import threading
+import time
 import unittest
 from datetime import date
 from decimal import Decimal
@@ -21,11 +24,13 @@ from getrichbot.email_mail import email_logged_text
 from getrichbot.eval_diagnosis import CODE_FIXES
 from getrichbot.eval_diagnosis import MAIL_GONE
 from getrichbot.eval_diagnosis import OPENAI_UNAVAILABLE
+from getrichbot.eval_diagnosis import YEN_SIGN_UNCLEAR
 from getrichbot.eval_diagnosis import cursor_prompt
 from getrichbot.eval_diagnosis import diagnose_unlogged
 from getrichbot.eval_diagnosis import diagnosis_key
 from getrichbot.eval_diagnosis import fixed_eval_cells
 from getrichbot.eval_log import parse_eval_rows
+from getrichbot.gmail_watch import HISTORY_KEY
 from getrichbot.gmail_watch import WriteOutcome
 from getrichbot.shop_category import category_from_keywords
 from test_dashboard_http import app_for
@@ -232,6 +237,21 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(fetched)
         self.assertIn("date=2026-11-27", fetched[0])
 
+    def test_a_yen_sign_is_not_guessed_as_jpy_or_cny(self):
+        mail = "¥1,200.00 at STARBUCKS on 21 Nov 2026 card ending 1234"
+        for currency in ("CNY", ""):
+            outcome, calls = _diagnose(
+                mail,
+                _read(amount="1200.00", currency=currency, expense_date="2026-11-21"),
+            )
+            diagnosis = outcome.diagnosis
+            self.assertEqual(len(calls), 1)
+            self.assertIsNotNone(diagnosis)
+            self.assertFalse(diagnosis.approve)
+            self.assertEqual(diagnosis.failed_check, YEN_SIGN_UNCLEAR)
+            self.assertEqual(diagnosis.what_went_wrong, YEN_SIGN_UNCLEAR)
+            self.assertNotIn("S$", diagnosis.what_i_will_do)
+
 
 class PromptTests(unittest.TestCase):
     def test_each_reason_code_names_its_file_and_hides_the_card_and_email(self):
@@ -359,6 +379,60 @@ class ApprovalTests(unittest.TestCase):
             outcome, calls = _diagnose("SGD 18.50 on 21 Nov 2026 card ending 1234", _read(), reason=reason)
             self.assertEqual(calls, [], reason)
             self.assertIsNone(outcome.diagnosis, reason)
+
+    def test_two_approves_at_once_write_one_row(self):
+        service, _mailbox, _state, writer = self._ready()
+
+        def slow_writer(row):
+            time.sleep(0.2)
+            writer.rows.append(row)
+            return WriteOutcome(logged=True, text=email_logged_text(row))
+
+        service.writer = slow_writer
+        results = []
+
+        def approve():
+            results.append(service.approve_diagnosis("mail-1"))
+
+        first = threading.Thread(target=approve)
+        second = threading.Thread(target=approve)
+        first.start()
+        second.start()
+        first.join()
+        second.join()
+        self.assertEqual(len(writer.rows), 1)
+        self.assertEqual(sum(1 for result in results if result.logged), 1)
+        self.assertTrue(any(result.message.startswith("Already approved") for result in results))
+
+    def test_the_gmail_push_returns_without_waiting_for_the_model(self):
+        service, mailbox, state, _writer = service_for(config_with())
+        service.diagnosis_enabled = True
+        state.set(HISTORY_KEY, "50")
+        mailbox.added = ["mail-1"]
+        mailbox.messages["mail-1"] = (
+            "Card transaction",
+            "Paid STARBUCKS on 21 Nov 2026 card ending 1234",
+            ("person-a@example.com",),
+        )
+        started = threading.Event()
+
+        def ask(text, categories):
+            started.set()
+            time.sleep(0.5)
+            return _read()
+
+        service.ask_model = ask
+        encoded = base64.urlsafe_b64encode(
+            json.dumps({"emailAddress": "mailbox@example.com", "historyId": "55"}).encode()
+        ).decode()
+        body = json.dumps({"message": {"data": encoded, "messageId": "1"}}).encode()
+        began = time.monotonic()
+        status, payload = service.handle_http("POST", {"authorization": "Bearer test-token"}, body)
+        elapsed = time.monotonic() - began
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertLess(elapsed, 0.3)
+        self.assertTrue(started.wait(1))
 
     def test_a_row_already_on_the_sheet_is_not_written_again(self):
         service, _mailbox, state, writer = self._ready()

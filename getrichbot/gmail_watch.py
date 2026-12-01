@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+import queue
 import threading
 import time
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ from getrichbot.email_mail import build_expense_row
 from getrichbot.email_mail import email_logged_text
 from getrichbot.ai import AIInterpreter
 from getrichbot.eval_diagnosis import CODE_FIXES
+from getrichbot.eval_diagnosis import DIAGNOSE_REASONS
 from getrichbot.eval_diagnosis import MAIL_GONE
 from getrichbot.eval_diagnosis import OPENAI_UNAVAILABLE
 from getrichbot.eval_diagnosis import STATUS_APPROVED
@@ -234,6 +236,12 @@ class EmailService:
         self.ask_model = None
         self.mark_eval = None
         self.eval_rows = None
+        self._diagnosis_queue: queue.Queue = queue.Queue()
+        self._diagnosis_lock = threading.Lock()
+        self._diagnosis_worker: threading.Thread | None = None
+        self._diagnosis_worker_guard = threading.Lock()
+        self._approve_guard = threading.Lock()
+        self._approve_locks: dict[str, threading.Lock] = {}
 
     def bind_notifier(self, loop, send) -> None:
         def notify(text: str) -> None:
@@ -874,10 +882,9 @@ class EmailService:
                 LOGGER.exception("Could not write the Eval Log row. The mail handling was not changed.")
         if result == "pass" or not self.diagnosis_enabled or not (body or "").strip():
             return
-        try:
-            self._ensure_diagnosis(message_id, subject, body, addresses, reason)
-        except Exception:
-            LOGGER.exception("Could not diagnose an unlogged mail. Nothing extra was logged.")
+        if reason and reason not in DIAGNOSE_REASONS:
+            return
+        self._enqueue_diagnosis(message_id, subject, body, addresses, reason)
 
     def open_unlogged(self, message_id: str) -> dict:
         if not valid_message_id(message_id):
@@ -923,6 +930,18 @@ class EmailService:
         }
 
     def approve_diagnosis(self, message_id: str) -> DiagnosisSettle:
+        with self._approve_lock(message_id):
+            return self._approve_diagnosis_locked(message_id)
+
+    def _approve_lock(self, message_id: str) -> threading.Lock:
+        with self._approve_guard:
+            lock = self._approve_locks.get(message_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._approve_locks[message_id] = lock
+            return lock
+
+    def _approve_diagnosis_locked(self, message_id: str) -> DiagnosisSettle:
         diagnosis = self._load_diagnosis(message_id)
         if diagnosis is None:
             return DiagnosisSettle(False, "I have not checked this mail yet.")
@@ -993,7 +1012,35 @@ class EmailService:
         self._save_diagnosis(message_id, replace(diagnosis, status=STATUS_DISMISSED, approve=False))
         return DiagnosisSettle(True, "Dismissed. I did not log this mail.")
 
+    def _enqueue_diagnosis(self, message_id: str, subject: str, body: str, addresses: tuple[str, ...], reason: str) -> None:
+        self._diagnosis_queue.put((message_id, subject, body, tuple(addresses), reason))
+        self._ensure_diagnosis_worker()
+
+    def _ensure_diagnosis_worker(self) -> None:
+        with self._diagnosis_worker_guard:
+            worker = self._diagnosis_worker
+            if worker is not None and worker.is_alive():
+                return
+            worker = threading.Thread(target=self._diagnosis_loop, name="eval-diagnosis", daemon=True)
+            self._diagnosis_worker = worker
+            worker.start()
+
+    def _diagnosis_loop(self) -> None:
+        while True:
+            item = self._diagnosis_queue.get()
+            try:
+                message_id, subject, body, addresses, reason = item
+                self._ensure_diagnosis(message_id, subject, body, addresses, reason)
+            except Exception:
+                LOGGER.exception("Could not diagnose an unlogged mail. Nothing extra was logged.")
+            finally:
+                self._diagnosis_queue.task_done()
+
     def _ensure_diagnosis(self, message_id: str, subject: str, body: str, addresses: tuple[str, ...], reason: str) -> DiagnosisOutcome:
+        with self._diagnosis_lock:
+            return self._ensure_diagnosis_now(message_id, subject, body, addresses, reason)
+
+    def _ensure_diagnosis_now(self, message_id: str, subject: str, body: str, addresses: tuple[str, ...], reason: str) -> DiagnosisOutcome:
         existing = self._load_diagnosis(message_id)
         if existing is not None:
             return DiagnosisOutcome(existing, "")

@@ -591,10 +591,10 @@ def _check_model_proposal(
 ) -> Diagnosis:
     failures: list[str] = []
     data_fix = _sheet_data_fix(mail_text, methods)
-    if _yen_sign_is_unclear(mail_text):
-        return _yen_sign_refusal(proposal, reason_code, YEN_SIGN_UNCLEAR)
-    currency, foreign = _currency(proposal.currency, mail_text)
     amount = _decimal(proposal.amount)
+    if _yen_sign_is_unclear(mail_text, amount):
+        return _yen_sign_refusal(proposal, reason_code, YEN_SIGN_UNCLEAR)
+    currency, foreign = _currency(proposal.currency, mail_text, amount)
     parsed_date = _parse_date(proposal.expense_date, today)
     sgd_amount = ""
     fx_note = ""
@@ -732,22 +732,63 @@ def _one_card(last4: str, methods) -> PaymentMethod | None:
     return matches[0]
 
 
-def _written_yen_codes(text: str) -> tuple[str, ...]:
-    found = []
-    for code in ("JPY", "CNY"):
-        if re.search(rf"(?<![A-Za-z]){code}(?![A-Za-z])", text or "", re.IGNORECASE):
-            found.append(code)
+_YEN_AMOUNT_RE = re.compile(r"[¥￥]\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?")
+
+
+def _written_yen_codes(text: str, amount: Decimal | None = None) -> tuple[str, ...] | None:
+    """JPY or CNY written next to the yen-sign amount, or None when that amount has no yen sign."""
+    if amount is None:
+        return None
+    target = amount.quantize(Decimal("0.01"))
+    found: list[str] | None = None
+    for match in _YEN_AMOUNT_RE.finditer(text or ""):
+        whole = match.group(1).replace(",", "")
+        frac = match.group(2) or ""
+        value = Decimal(f"{whole}.{frac}" if frac else whole).quantize(Decimal("0.01"))
+        if value != target:
+            continue
+        codes = _codes_beside_yen_amount(text, match.start(), match.end())
+        if found is None:
+            found = codes
+            continue
+        for code in codes:
+            if code not in found:
+                found.append(code)
+    if found is None:
+        return None
     return tuple(found)
 
 
-def _yen_sign_is_unclear(mail_text: str) -> bool:
-    text = mail_text or ""
-    if "¥" not in text and "￥" not in text:
+def _codes_beside_yen_amount(text: str, start: int, end: int) -> list[str]:
+    before = text[max(0, start - 12) : start]
+    after = text[end : end + 16]
+    codes: list[str] = []
+    pre = re.search(r"(?:(JPY|CNY)\s+)?(JPY|CNY)\s*$", before, re.IGNORECASE)
+    if pre:
+        for group in pre.groups():
+            if group and group.upper() not in codes:
+                codes.append(group.upper())
+    post = re.match(
+        r"\s*(?:\(\s*(JPY|CNY)\s*\)|(JPY|CNY)(?:\s+(JPY|CNY))?)",
+        after,
+        re.IGNORECASE,
+    )
+    if post:
+        for group in post.groups():
+            if group and group.upper() not in codes:
+                codes.append(group.upper())
+    return codes
+
+
+def _yen_sign_is_unclear(mail_text: str, amount: Decimal | None = None) -> bool:
+    codes = _written_yen_codes(mail_text, amount)
+    if codes is None:
         return False
-    return len(_written_yen_codes(text)) != 1
+    return len(codes) != 1
 
 
 def _yen_sign_refusal(proposal: Proposal, reason_code: str, sentence: str) -> Diagnosis:
+    proposal = replace(proposal, currency="", sgd_amount="", fx_note="")
     return replace(
         _checked(proposal, [sentence], reason_code=reason_code, what_went_wrong=sentence),
         why_it_failed=sentence,
@@ -758,17 +799,16 @@ def _yen_sign_refusal(proposal: Proposal, reason_code: str, sentence: str) -> Di
     )
 
 
-def _currency(stated: str, mail_text: str) -> tuple[str, bool]:
-    text = mail_text or ""
-    if "¥" in text or "￥" in text:
-        written = _foreign_currency(text)
-        if written in {"JPY", "CNY"}:
-            return written, True
+def _currency(stated: str, mail_text: str, amount: Decimal | None = None) -> tuple[str, bool]:
+    codes = _written_yen_codes(mail_text, amount)
+    if codes is not None:
+        if len(codes) == 1:
+            return codes[0], True
         return "", True
     code = (stated or "").strip().upper()
     if code in {"S$", "SG$"}:
         code = "SGD"
-    written = _foreign_currency(text)
+    written = _foreign_currency(mail_text, amount)
     if written and (code in _LOCAL_CURRENCY or code == "SGD"):
         return written, True
     if written and code != written:
@@ -778,14 +818,13 @@ def _currency(stated: str, mail_text: str) -> tuple[str, bool]:
     return code, True
 
 
-def _foreign_currency(mail_text: str) -> str:
-    text = mail_text or ""
-    if "¥" in text or "￥" in text:
-        codes = _written_yen_codes(text)
+def _foreign_currency(mail_text: str, amount: Decimal | None = None) -> str:
+    codes = _written_yen_codes(mail_text, amount)
+    if codes is not None:
         if len(codes) == 1:
             return codes[0]
         return ""
-    for hit in read_money(text, bare_numbers=False):
+    for hit in read_money(mail_text or "", bare_numbers=False):
         if hit.kind == "money" and hit.currency and hit.currency != "SGD":
             return hit.currency
     return ""

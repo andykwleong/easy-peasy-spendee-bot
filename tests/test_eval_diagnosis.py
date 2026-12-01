@@ -312,6 +312,41 @@ class CheckTests(unittest.TestCase):
             self.assertEqual(diagnosis.failed_check, YEN_SIGN_UNCLEAR)
             self.assertNotIn("S$1200.00", diagnosis.what_i_will_do)
 
+    def test_a_yen_code_counts_only_beside_the_proposed_amount(self):
+        clear_rate_cache()
+        methods = (PaymentMethod("Sample Visa", "Me", "Credit Card", "Calendar", 1, "4634"),)
+        bare = (
+            "Card ending 4634. Amount: ¥1,200 at SHOP.\n\nFor help with CNY payments call us.",
+            "Card ending 4634. Amount: ¥1,200 at CNY MART",
+        )
+        for mail in bare:
+            stated = "JPY" if "CNY MART" in mail else ""
+            outcome, _calls = _diagnose(
+                mail,
+                _read(amount="1200.00", currency=stated, expense_date="2026-11-21", card_last4="4634"),
+                methods=methods,
+            )
+            diagnosis = outcome.diagnosis
+            self.assertFalse(diagnosis.approve, mail)
+            self.assertEqual(diagnosis.failed_check, YEN_SIGN_UNCLEAR)
+            self.assertNotEqual(diagnosis.proposal.currency if diagnosis.proposal else "", "JPY")
+
+        def fetch(url):
+            if "/myr/" in url:
+                return '{"date":"2026-11-21","base":"MYR","quote":"SGD","rate":0.31325}'
+            raise AssertionError(url)
+        outcome, _calls = _diagnose(
+            "Card ending 4634. Amount: MYR 45.00 at GRAB. Footer: JPY ¥ promos",
+            _read(amount="45.00", currency="", expense_date="2026-11-21", shop="GRAB", card_last4="4634"),
+            methods=methods,
+            fx_fetch=fetch,
+        )
+        diagnosis = outcome.diagnosis
+        self.assertTrue(diagnosis.approve)
+        self.assertEqual(diagnosis.proposal.currency, "MYR")
+        self.assertEqual(diagnosis.proposal.sgd_amount, "14.55")
+        self.assertNotEqual(diagnosis.proposal.currency, "JPY")
+
 
 class PromptTests(unittest.TestCase):
     def test_each_reason_code_names_its_file_and_hides_the_card_and_email(self):

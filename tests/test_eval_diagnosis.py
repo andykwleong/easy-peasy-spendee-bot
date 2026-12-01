@@ -25,6 +25,7 @@ from getrichbot.email_mail import email_logged_text
 from getrichbot.eval_diagnosis import CODE_FIXES
 from getrichbot.eval_diagnosis import MAIL_GONE
 from getrichbot.eval_diagnosis import OPENAI_UNAVAILABLE
+from getrichbot.eval_diagnosis import KANJI_AMOUNT_MARK
 from getrichbot.eval_diagnosis import YEN_SIGN_UNCLEAR
 from getrichbot.eval_diagnosis import cursor_prompt
 from getrichbot.eval_diagnosis import diagnose_unlogged
@@ -346,6 +347,29 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(diagnosis.proposal.currency, "MYR")
         self.assertEqual(diagnosis.proposal.sgd_amount, "14.55")
         self.assertNotEqual(diagnosis.proposal.currency, "JPY")
+
+    def test_a_yen_mark_after_the_amount_is_never_singapore_dollars(self):
+        methods = (PaymentMethod("Sample Visa", "Me", "Credit Card", "Calendar", 1, "4634"),)
+        mails = (
+            ("Card ending 4634. Amount: 1,200 ¥ at SHOP", YEN_SIGN_UNCLEAR),
+            ("Card ending 4634. Amount: 1,200¥ at SHOP", YEN_SIGN_UNCLEAR),
+            ("Card ending 4634. Amount: 1,200円 at SHOP", KANJI_AMOUNT_MARK),
+            ("Card ending 4634. Amount: 1,200元 at SHOP", KANJI_AMOUNT_MARK),
+            ("Card ending 4634. Amount: ¥1,200 CNYX at SHOP", YEN_SIGN_UNCLEAR),
+        )
+        for mail, sentence in mails:
+            for stated in ("", "SGD", "JPY"):
+                outcome, _calls = _diagnose(
+                    mail,
+                    _read(amount="1200.00", currency=stated, expense_date="2026-11-21", shop="SHOP", card_last4="4634"),
+                    methods=methods,
+                )
+                diagnosis = outcome.diagnosis
+                self.assertFalse(diagnosis.approve, (mail, stated))
+                self.assertEqual(diagnosis.failed_check, sentence, (mail, stated))
+                self.assertNotIn("S$", diagnosis.what_i_will_do)
+                self.assertNotEqual(diagnosis.proposal.sgd_amount if diagnosis.proposal else "", "1200.00")
+                self.assertNotEqual(diagnosis.proposal.currency if diagnosis.proposal else "", "SGD")
 
 
 class PromptTests(unittest.TestCase):

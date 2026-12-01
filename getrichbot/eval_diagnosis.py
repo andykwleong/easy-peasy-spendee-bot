@@ -52,6 +52,7 @@ CAUSE_RULES = "rules"
 OPENAI_UNAVAILABLE = "I could not check this mail just now."
 MAIL_GONE = "That mail is no longer in Gmail. I did not log an amount."
 YEN_SIGN_UNCLEAR = "The mail shows a yen sign. I cannot tell JPY from CNY, so I will not log it."
+KANJI_AMOUNT_MARK = "The amount is written with 円 or 元. I will not guess JPY or CNY, so I will not log it."
 REPO = "andykwleong/easy-peasy-spendee-bot"
 DIAGNOSE_REASONS = frozenset(
     {
@@ -594,7 +595,12 @@ def _check_model_proposal(
     amount = _decimal(proposal.amount)
     if _yen_sign_is_unclear(mail_text, amount):
         return _yen_sign_refusal(proposal, reason_code, YEN_SIGN_UNCLEAR)
+    if _amount_before_kanji(mail_text, amount):
+        return _yen_sign_refusal(proposal, reason_code, KANJI_AMOUNT_MARK)
     currency, foreign = _currency(proposal.currency, mail_text, amount)
+    if currency in {"", "SGD"} and _amount_next_to_yen_mark(mail_text, amount):
+        sentence = YEN_SIGN_UNCLEAR if _written_yen_codes(mail_text, amount) is not None else KANJI_AMOUNT_MARK
+        return _yen_sign_refusal(proposal, reason_code, sentence)
     parsed_date = _parse_date(proposal.expense_date, today)
     sgd_amount = ""
     fx_note = ""
@@ -732,44 +738,63 @@ def _one_card(last4: str, methods) -> PaymentMethod | None:
     return matches[0]
 
 
-_YEN_AMOUNT_RE = re.compile(r"[¥￥]\s*(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?")
+_AMOUNT_BODY = r"(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?"
+_YEN_BEFORE_RE = re.compile(rf"[¥￥]\s*{_AMOUNT_BODY}(?!\d)")
+_YEN_AFTER_RE = re.compile(rf"(?<![\d,.]){_AMOUNT_BODY}\s*[¥￥]")
+_KANJI_AFTER_RE = re.compile(rf"(?<![\d,.]){_AMOUNT_BODY}\s*[円元]")
+_YEN_CODE = r"(JPY|CNY)(?![A-Za-z0-9_])"
+
+
+def _amount_from_match(match: re.Match[str]) -> Decimal:
+    whole = match.group(1).replace(",", "")
+    frac = match.group(2) or ""
+    return Decimal(f"{whole}.{frac}" if frac else whole).quantize(Decimal("0.01"))
+
+
+def _matches_for_amount(text: str, amount: Decimal | None, patterns) -> list[re.Match[str]]:
+    if amount is None:
+        return []
+    target = amount.quantize(Decimal("0.01"))
+    found = []
+    for pattern in patterns:
+        for match in pattern.finditer(text or ""):
+            if _amount_from_match(match) == target:
+                found.append(match)
+    return found
 
 
 def _written_yen_codes(text: str, amount: Decimal | None = None) -> tuple[str, ...] | None:
     """JPY or CNY written next to the yen-sign amount, or None when that amount has no yen sign."""
-    if amount is None:
+    matches = _matches_for_amount(text, amount, (_YEN_BEFORE_RE, _YEN_AFTER_RE))
+    if not matches:
         return None
-    target = amount.quantize(Decimal("0.01"))
-    found: list[str] | None = None
-    for match in _YEN_AMOUNT_RE.finditer(text or ""):
-        whole = match.group(1).replace(",", "")
-        frac = match.group(2) or ""
-        value = Decimal(f"{whole}.{frac}" if frac else whole).quantize(Decimal("0.01"))
-        if value != target:
-            continue
-        codes = _codes_beside_yen_amount(text, match.start(), match.end())
-        if found is None:
-            found = codes
-            continue
-        for code in codes:
+    found: list[str] = []
+    for match in matches:
+        for code in _codes_beside_yen_amount(text, match.start(), match.end()):
             if code not in found:
                 found.append(code)
-    if found is None:
-        return None
     return tuple(found)
+
+
+def _amount_before_kanji(text: str, amount: Decimal | None) -> bool:
+    return bool(_matches_for_amount(text, amount, (_KANJI_AFTER_RE,)))
+
+
+def _amount_next_to_yen_mark(text: str, amount: Decimal | None) -> bool:
+    return bool(_matches_for_amount(text, amount, (_YEN_BEFORE_RE, _YEN_AFTER_RE, _KANJI_AFTER_RE)))
 
 
 def _codes_beside_yen_amount(text: str, start: int, end: int) -> list[str]:
     before = text[max(0, start - 12) : start]
     after = text[end : end + 16]
     codes: list[str] = []
-    pre = re.search(r"(?:(JPY|CNY)\s+)?(JPY|CNY)\s*$", before, re.IGNORECASE)
+    pre = re.search(rf"(?:{_YEN_CODE}\s+)?{_YEN_CODE}\s*$", before, re.IGNORECASE)
     if pre:
         for group in pre.groups():
             if group and group.upper() not in codes:
                 codes.append(group.upper())
     post = re.match(
-        r"\s*(?:\(\s*(JPY|CNY)\s*\)|(JPY|CNY)(?:\s+(JPY|CNY))?)",
+        rf"\s*(?:\(\s*{_YEN_CODE}\s*\)|{_YEN_CODE}(?:\s+{_YEN_CODE})?)",
         after,
         re.IGNORECASE,
     )

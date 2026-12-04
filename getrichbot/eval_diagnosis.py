@@ -752,11 +752,18 @@ _KANJI_AFTER_RE = re.compile(rf"(?<![\d,.]){_AMOUNT_BODY}\s*[円元]")
 _YEN_CODE = r"(?<![A-Za-z0-9_])(JPY|CNY)(?![A-Za-z0-9_])"
 _SGD_BEFORE_RE = re.compile(r"(?i)(?:(?<![A-Za-z])S\$|(?<![A-Za-z])SGD|(?<![A-Za-z])\$)\s*$")
 _SGD_AFTER_RE = re.compile(r"(?i)^\s*(?:S\$|SGD)(?![A-Za-z])")
-_FOREIGN_ISO_RE = re.compile(
-    r"(?<![A-Za-z])(?:"
-    + "|".join(sorted((code for code in _ISO if code != "SGD"), key=len, reverse=True))
-    + r")(?![A-Za-z])"
+_ANY_CASE_CODES = frozenset({"USD", "MYR", "EUR", "JPY", "THB", "GBP", "AUD", "HKD", "IDR", "KRW", "TWD", "CNY"})
+_ENGLISH_WORD_CODES = frozenset(
+    {"ALL", "BAM", "BOB", "COP", "CUP", "GEL", "MAD", "MOP", "PEN", "RUB", "SOS", "TOP", "TRY"}
 )
+_CAPITAL_ISO_CODES = tuple(
+    sorted(code for code in _ISO if code not in _ANY_CASE_CODES and code not in _ENGLISH_WORD_CODES and code != "SGD")
+)
+_ANY_CASE_ISO_RE = re.compile(
+    r"(?<![A-Za-z])(?:" + "|".join(sorted(_ANY_CASE_CODES)) + r")(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_CAPITAL_ISO_RE = re.compile(r"(?<![A-Za-z])(?:" + "|".join(_CAPITAL_ISO_CODES) + r")(?![A-Za-z])")
 _FOREIGN_SIGN_RE = re.compile(
     r"US\$|HK\$|NT\$|A\$|(?<![A-Za-z])RM(?![A-Za-z])|[¥￥円元€£]"
     r"|(?<![A-Za-z])(?:yens?|bahts?|ringgits?|euros?|pounds?|rmb)(?![A-Za-z])",
@@ -828,7 +835,11 @@ def _line_window(text: str, index: int) -> str:
 
 
 def _window_has_foreign_mark(window: str) -> bool:
-    return _FOREIGN_ISO_RE.search(window) is not None or _FOREIGN_SIGN_RE.search(window) is not None
+    return (
+        _ANY_CASE_ISO_RE.search(window) is not None
+        or _CAPITAL_ISO_RE.search(window) is not None
+        or _FOREIGN_SIGN_RE.search(window) is not None
+    )
 
 
 def _foreign_mark_near_unmarked_amount(text: str, amount: Decimal | None) -> bool:

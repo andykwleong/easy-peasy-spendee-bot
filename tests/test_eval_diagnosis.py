@@ -383,6 +383,10 @@ class CheckTests(unittest.TestCase):
             "Card ending 4634. Currency: JPY\nAmount: 1,200",
             "Card ending 4634. Amount (¥):\n1,200",
             "Card ending 4634. Amount: 20.00 at SHOP\n\nCurrency: USD",
+            "Card ending 4634. Currency: usd\nAmount: 20.00",
+            "Card ending 4634. Amount: 20.00\ncurrency: myr",
+            "Card ending 4634. Amount (usd): 20.00 at SHOP",
+            "Card ending 4634. Currency: CHF\nAmount: 20.00",
         )
         for mail in mails:
             amount = "1200.00" if "1,200" in mail else "20.00"
@@ -408,6 +412,15 @@ class CheckTests(unittest.TestCase):
             ("Card ending 4634. Amount: SGD 10.78 (JPY ¥1,200)", "10.78", "SHOP"),
             ("Card ending 4634. Amount: S$12.00 ¥1,200 at SHOP", "12.00", "SHOP"),
             ("Card ending 4634. Amount: 20.00 at SHOP\nThanks for shopping\nCurrency: USD", "20.00", "SHOP"),
+            (
+                "A transaction of S$26.70 was made at KOPI on 27/11/26 card ending 4634\nOverseas? Fees apply in USD",
+                "26.70",
+                "KOPI",
+            ),
+            ("Card ending 4634. Amount: 20.00 at SHOP\nALL TRANSACTIONS are listed below.", "20.00", "SHOP"),
+            ("Card ending 4634. Amount: 20.00 at SHOP\nPLEASE TRY AGAIN later.", "20.00", "SHOP"),
+            ("Card ending 4634. Amount: 20.00 at SHOP\nTOP UP your card.", "20.00", "SHOP"),
+            ("Card ending 4634. Currency: chf\nAmount: 20.00", "20.00", "SHOP"),
         )
         for mail, amount, shop in kept:
             for stated in ("", "SGD"):

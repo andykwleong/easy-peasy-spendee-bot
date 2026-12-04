@@ -15,7 +15,7 @@ Card summary shows the signed-in person's credit cards, including a card with no
 - Sign in to the dashboard and choose `Cards` in the section navigation.
 - Choose the chip named `Andy` or `FX` to switch person. Andy is Alex's cards. FX is Sam's cards.
 - Tap a card to open its purchases under that card. Tap it again to close them.
-- Choose `Current` or `Previous` next to Andy and FX. Previous says `Card summary - Last cycle`. Under the heading, Andy and FX each show a spent total for that cycle.
+- Choose `Current` or `Previous` next to Andy and FX. Previous says `Card summary - Last cycle`. Under the heading, the spent total is for the person whose chip is selected, Andy or FX.
 - In Telegram, `card summary` and `/cards` show only the requester's own cards. This harness does not send those messages.
 
 ## Driving it with verify-dashboard

@@ -1128,8 +1128,8 @@ function cycleChip(offset, label) {
 }
 
 function renderPersonTotals() {
-  const totals = state.payload && state.payload.person_totals;
-  if (!Array.isArray(totals) || !totals.length) return null;
+  const totals = visiblePersonTotals();
+  if (!totals.length) return null;
   const line = el("div", "person-totals");
   totals.forEach((person) => {
     const item = el("p", "person-total");
@@ -1137,6 +1137,26 @@ function renderPersonTotals() {
     line.append(item);
   });
   return line;
+}
+
+function visiblePersonTotals() {
+  const totals = state.payload && state.payload.person_totals;
+  if (!Array.isArray(totals) || !totals.length) return [];
+  const people = personFilters();
+  if (people.length <= 1) {
+    if (people.length === 1) {
+      const matched = totals.filter((total) => sameCardsPerson(people[0], total));
+      if (matched.length) return matched;
+    }
+    return totals;
+  }
+  const selected = people.filter((person) => cardsPersonPressed(person));
+  return totals.filter((total) => selected.some((person) => sameCardsPerson(person, total)));
+}
+
+function sameCardsPerson(person, total) {
+  if (person.scope && total.scope) return person.scope === total.scope;
+  return person.label === total.label;
 }
 
 function cardGrid(cards) {

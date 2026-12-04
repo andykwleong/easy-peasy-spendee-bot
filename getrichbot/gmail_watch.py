@@ -4,9 +4,11 @@ import asyncio
 import base64
 import json
 import logging
+import queue
 import threading
 import time
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import date
 from datetime import datetime
 from decimal import Decimal
@@ -27,8 +29,31 @@ from getrichbot.email_mail import REASON_SHEET_UNREADABLE
 from getrichbot.email_mail import EmailDecision
 from getrichbot.email_mail import INCOME_MISC
 from getrichbot.email_mail import SINGAPORE_TZ
+from getrichbot.email_mail import _entry_id
 from getrichbot.email_mail import build_expense_row
+from getrichbot.email_mail import email_logged_text
+from getrichbot.ai import AIInterpreter
+from getrichbot.eval_diagnosis import CODE_FIXES
+from getrichbot.eval_diagnosis import DIAGNOSE_REASONS
+from getrichbot.eval_diagnosis import MAIL_GONE
+from getrichbot.eval_diagnosis import OPENAI_UNAVAILABLE
+from getrichbot.eval_diagnosis import STATUS_APPROVED
+from getrichbot.eval_diagnosis import STATUS_DISMISSED
+from getrichbot.eval_diagnosis import Diagnosis
+from getrichbot.eval_diagnosis import DiagnosisOutcome
+from getrichbot.eval_diagnosis import cursor_prompt
+from getrichbot.eval_diagnosis import diagnose_unlogged
+from getrichbot.eval_diagnosis import diagnosis_key
+from getrichbot.eval_diagnosis import expense_row_for
+from getrichbot.eval_diagnosis import parse_diagnosis
+from getrichbot.eval_diagnosis import recheck_stored_proposal
+from getrichbot.eval_diagnosis import why_for
 from getrichbot.eval_log import eval_sheet_row
+from getrichbot.eval_log import failed_message_ids
+from getrichbot.eval_log import limit_mail_text
+from getrichbot.eval_log import mask_card_digits
+from getrichbot.eval_log import parse_eval_rows
+from getrichbot.eval_log import valid_message_id
 from getrichbot.shop_category import apply_shop_keyword
 from getrichbot.shop_category import email_shop_match
 from getrichbot.shop_category import shop_choice_state_key
@@ -119,6 +144,13 @@ class WriteOutcome:
 
 
 @dataclass(frozen=True)
+class DiagnosisSettle:
+    ok: bool
+    message: str
+    logged: bool = False
+
+
+@dataclass(frozen=True)
 class PushNote:
     history_id: str
 
@@ -200,6 +232,16 @@ class EmailService:
         self._lock = threading.RLock()
         self.eval_log = None
         self.fx_fetch = None
+        self.diagnosis_enabled = False
+        self.ask_model = None
+        self.mark_eval = None
+        self.eval_rows = None
+        self._diagnosis_queue: queue.Queue = queue.Queue()
+        self._diagnosis_lock = threading.Lock()
+        self._diagnosis_worker: threading.Thread | None = None
+        self._diagnosis_worker_guard = threading.Lock()
+        self._approve_guard = threading.Lock()
+        self._approve_locks: dict[str, threading.Lock] = {}
 
     def bind_notifier(self, loop, send) -> None:
         def notify(text: str) -> None:
@@ -663,7 +705,15 @@ class EmailService:
         decision = self._decide(subject, body, addresses)
         if decision.action == "ignore":
             self.state.set(_message_key(message_id), "ignored")
-            self._record_eval(message_id, sender, subject, result="fail", reason=decision.reason or REASON_NOT_WRITTEN)
+            self._record_eval(
+                message_id,
+                sender,
+                subject,
+                result="fail",
+                reason=decision.reason or REASON_NOT_WRITTEN,
+                body=body,
+                addresses=addresses,
+            )
             return []
         if decision.action == "ask":
             if decision.fx_hold:
@@ -673,7 +723,15 @@ class EmailService:
                 self.state.set(_message_key(message_id), "channel")
             else:
                 self.state.set(_message_key(message_id), "asked")
-            self._record_eval(message_id, sender, subject, result="fail", reason=decision.reason or REASON_NOT_WRITTEN)
+            self._record_eval(
+                message_id,
+                sender,
+                subject,
+                result="fail",
+                reason=decision.reason or REASON_NOT_WRITTEN,
+                body=body,
+                addresses=addresses,
+            )
             return [decision.text] if decision.text else []
         if decision.action == "reverse":
             removed, text = self._reverse(decision)
@@ -690,10 +748,18 @@ class EmailService:
             else:
                 reason = REASON_NOT_WRITTEN
                 result = "fail"
-            self._record_eval(message_id, sender, subject, result=result, reason=reason)
+            self._record_eval(
+                message_id,
+                sender,
+                subject,
+                result=result,
+                reason=reason,
+                body=body,
+                addresses=addresses,
+            )
             return [text] if text else []
         if decision.action == "log":
-            text = self._write(decision, message_id, subject, sender)
+            text = self._write(decision, message_id, subject, sender, body, addresses)
             return [text] if text else []
         return []
 
@@ -722,10 +788,26 @@ class EmailService:
             return False, REVERSAL_MISSING_TEXT
         return True, reversal_removed_text(match)
 
-    def _write(self, decision: EmailDecision, message_id: str, subject: str = "", sender: str = "") -> str:
+    def _write(
+        self,
+        decision: EmailDecision,
+        message_id: str,
+        subject: str = "",
+        sender: str = "",
+        body: str = "",
+        addresses: tuple[str, ...] = (),
+    ) -> str:
         if decision.category == INCOME_MISC and not self.context.has_income_misc():
             self.state.set(_message_key(message_id), "asked")
-            self._record_eval(message_id, sender, subject, result="fail", reason=REASON_NO_INCOME_MISC)
+            self._record_eval(
+                message_id,
+                sender,
+                subject,
+                result="fail",
+                reason=REASON_NO_INCOME_MISC,
+                body=body,
+                addresses=addresses,
+            )
             return (
                 "I have not logged this. The sheet has no category named exactly "
                 "Income - misc, and I will not invent one."
@@ -757,6 +839,8 @@ class EmailService:
             category_source=decision.category_source if outcome.logged else "",
             final_category=decision.category if outcome.logged else "",
             purchase=outcome.logged and decision.kind == "purchase",
+            body=body,
+            addresses=addresses,
         )
         return text
 
@@ -773,11 +857,11 @@ class EmailService:
         category_source: str = "",
         final_category: str = "",
         purchase: bool = False,
+        body: str = "",
+        addresses: tuple[str, ...] = (),
     ) -> None:
         """Append one Eval Log row. A failed append is logged and does not stop the mail."""
         writer = self.eval_log
-        if writer is None:
-            return
         row = eval_sheet_row(
             logged_on=self._now().date().isoformat(),
             message_id=message_id,
@@ -791,10 +875,298 @@ class EmailService:
             final_category=final_category,
             purchase=purchase,
         )
+        if writer is not None:
+            try:
+                writer(row)
+            except Exception:
+                LOGGER.exception("Could not write the Eval Log row. The mail handling was not changed.")
+        if result == "pass" or not self.diagnosis_enabled or not (body or "").strip():
+            return
+        if reason and reason not in DIAGNOSE_REASONS:
+            return
+        self._enqueue_diagnosis(message_id, subject, body, addresses, reason)
+
+    def open_unlogged(self, message_id: str) -> dict:
+        if not valid_message_id(message_id):
+            return {"ok": False, "message": "I could not read that mail."}
         try:
-            writer(row)
+            subject, body, addresses = self._fetched_parts(message_id)
+        except Exception as exc:
+            if _is_not_found(exc) or isinstance(exc, KeyError):
+                LOGGER.info("Gmail message %s is no longer in the mailbox.", message_id)
+                return {"ok": False, "message": MAIL_GONE}
+            LOGGER.exception("Could not read one unlogged mail.")
+            return {"ok": False, "message": "I could not read that mail."}
+        if not (body or "").strip():
+            return {"ok": False, "message": MAIL_GONE}
+        reason = self._eval_reason(message_id)
+        outcome = self._ensure_diagnosis(message_id, subject, body, addresses, reason)
+        prompt = ""
+        if outcome.diagnosis is not None:
+            public = outcome.diagnosis.eval_page_fields()
+            if outcome.diagnosis.prompt_reason:
+                expected = outcome.diagnosis.what_i_will_do
+                if not outcome.diagnosis.approve:
+                    expected = f"Do not log a guessed amount. {outcome.diagnosis.failed_check}".strip()
+                prompt = cursor_prompt(outcome.diagnosis.prompt_reason, body, expected)
+        else:
+            public = {
+                "status": "",
+                "what_went_wrong": outcome.notice or "I could not check this mail just now.",
+                "why_it_failed": why_for(reason) if reason else "",
+                "what_i_will_do": "I will not log this mail.",
+                "approve": False,
+                "failed_check": outcome.notice or OPENAI_UNAVAILABLE,
+                "data_fix": "",
+                "prompt_reason": reason if reason in CODE_FIXES and outcome.notice == OPENAI_UNAVAILABLE else "",
+            }
+            if public["prompt_reason"]:
+                prompt = cursor_prompt(reason, body, "Do not log a guessed amount.")
+        return {
+            "ok": True,
+            "body": limit_mail_text(body),
+            "diagnosis": public,
+            "cursor_prompt": prompt,
+        }
+
+    def approve_diagnosis(self, message_id: str) -> DiagnosisSettle:
+        with self._approve_lock(message_id):
+            return self._approve_diagnosis_locked(message_id)
+
+    def _approve_lock(self, message_id: str) -> threading.Lock:
+        with self._approve_guard:
+            lock = self._approve_locks.get(message_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._approve_locks[message_id] = lock
+            return lock
+
+    def _approve_diagnosis_locked(self, message_id: str) -> DiagnosisSettle:
+        diagnosis = self._load_diagnosis(message_id)
+        if diagnosis is None:
+            return DiagnosisSettle(False, "I have not checked this mail yet.")
+        if diagnosis.status == STATUS_DISMISSED:
+            return DiagnosisSettle(False, "This mail was dismissed. I did not log it.")
+        if diagnosis.status == STATUS_APPROVED:
+            self._mark_fixed(message_id, diagnosis)
+            self._send_notice_once(message_id, diagnosis)
+            return DiagnosisSettle(True, "Already approved. I did not log it again.")
+        try:
+            _subject, body, _addresses = self._fetched_parts(message_id)
+        except Exception as exc:
+            if _is_not_found(exc) or isinstance(exc, KeyError):
+                LOGGER.info("Gmail message %s is no longer in the mailbox.", message_id)
+                return DiagnosisSettle(False, MAIL_GONE)
+            LOGGER.exception("Could not read a mail before approval.")
+            return DiagnosisSettle(False, "I could not read that mail. I did not log an amount.")
+        if not (body or "").strip():
+            return DiagnosisSettle(False, MAIL_GONE)
+        try:
+            methods = tuple(self.context.methods())
+            categories = tuple(self.context.categories())
         except Exception:
-            LOGGER.exception("Could not write the Eval Log row. The mail handling was not changed.")
+            LOGGER.exception("Could not read cards or categories before approval.")
+            return DiagnosisSettle(False, "I could not read the sheet, so I did not log it.")
+        reviewed = recheck_stored_proposal(
+            diagnosis,
+            mask_card_digits(body),
+            methods,
+            categories,
+            getattr(self.context, "channels_for", None),
+            self._now().date(),
+            fx_fetch=self.fx_fetch,
+        )
+        if not reviewed.approve or reviewed.proposal is None:
+            self._save_diagnosis(message_id, reviewed)
+            return DiagnosisSettle(False, reviewed.failed_check or "I will not log this mail.")
+        entry_id = reviewed.proposal.entry_id or _entry_id()
+        claimed = replace(reviewed, proposal=replace(reviewed.proposal, entry_id=entry_id))
+        self._save_diagnosis(message_id, claimed)
+        exists, readable = self._entry_state(entry_id)
+        if not readable:
+            return DiagnosisSettle(False, "I could not read the sheet, so I did not log it.")
+        row = expense_row_for(claimed, chat_id=self.config.chat_id, now=self._now())
+        if row is None:
+            return DiagnosisSettle(False, "I will not log this mail.")
+        if exists:
+            text = claimed.notice or email_logged_text(row)
+            self._finish(message_id, claimed, text, tell=not claimed.told)
+            return DiagnosisSettle(True, "Already logged. I did not log it again.")
+        if not self._still_unlogged(message_id):
+            return DiagnosisSettle(False, "This mail is not waiting to be logged.")
+        outcome = self.writer(row)
+        if not outcome.logged:
+            return DiagnosisSettle(False, outcome.text or "I did not log this mail.")
+        text = outcome.text or email_logged_text(row)
+        self._finish(message_id, claimed, text, tell=True)
+        return DiagnosisSettle(True, text, logged=True)
+
+    def dismiss_diagnosis(self, message_id: str) -> DiagnosisSettle:
+        diagnosis = self._load_diagnosis(message_id)
+        if diagnosis is None:
+            return DiagnosisSettle(False, "I have not checked this mail yet.")
+        if diagnosis.status == STATUS_APPROVED:
+            return DiagnosisSettle(False, "This mail is already logged. I did not dismiss it.")
+        if diagnosis.status == STATUS_DISMISSED:
+            return DiagnosisSettle(True, "Already dismissed. I did not log it.")
+        self._save_diagnosis(message_id, replace(diagnosis, status=STATUS_DISMISSED, approve=False))
+        return DiagnosisSettle(True, "Dismissed. I did not log this mail.")
+
+    def _enqueue_diagnosis(self, message_id: str, subject: str, body: str, addresses: tuple[str, ...], reason: str) -> None:
+        self._diagnosis_queue.put((message_id, subject, body, tuple(addresses), reason))
+        self._ensure_diagnosis_worker()
+
+    def _ensure_diagnosis_worker(self) -> None:
+        with self._diagnosis_worker_guard:
+            worker = self._diagnosis_worker
+            if worker is not None and worker.is_alive():
+                return
+            worker = threading.Thread(target=self._diagnosis_loop, name="eval-diagnosis", daemon=True)
+            self._diagnosis_worker = worker
+            worker.start()
+
+    def _diagnosis_loop(self) -> None:
+        while True:
+            item = self._diagnosis_queue.get()
+            try:
+                message_id, subject, body, addresses, reason = item
+                self._ensure_diagnosis(message_id, subject, body, addresses, reason)
+            except Exception:
+                LOGGER.exception("Could not diagnose an unlogged mail. Nothing extra was logged.")
+            finally:
+                self._diagnosis_queue.task_done()
+
+    def _ensure_diagnosis(self, message_id: str, subject: str, body: str, addresses: tuple[str, ...], reason: str) -> DiagnosisOutcome:
+        with self._diagnosis_lock:
+            return self._ensure_diagnosis_now(message_id, subject, body, addresses, reason)
+
+    def _ensure_diagnosis_now(self, message_id: str, subject: str, body: str, addresses: tuple[str, ...], reason: str) -> DiagnosisOutcome:
+        existing = self._load_diagnosis(message_id)
+        if existing is not None:
+            return DiagnosisOutcome(existing, "")
+        if not self.diagnosis_enabled:
+            return DiagnosisOutcome(None, "")
+        outcome = self._run_diagnosis(subject, body, addresses, reason)
+        if outcome.diagnosis is not None:
+            try:
+                self._save_diagnosis(message_id, outcome.diagnosis)
+            except Exception:
+                LOGGER.exception("Could not store the diagnosis. The mail was not logged.")
+                return DiagnosisOutcome(None, OPENAI_UNAVAILABLE)
+        return outcome
+
+    def _run_diagnosis(self, subject: str, body: str, addresses: tuple[str, ...], reason: str) -> DiagnosisOutcome:
+        def ask(text: str, categories: tuple[str, ...]):
+            if self.ask_model is None:
+                raise RuntimeError("The model is not configured.")
+            return self.ask_model(text, categories)
+
+        try:
+            methods = tuple(self.context.methods())
+            categories = tuple(self.context.categories())
+        except Exception:
+            LOGGER.exception("Could not read cards or categories for a diagnosis.")
+            return DiagnosisOutcome(None, OPENAI_UNAVAILABLE)
+        return diagnose_unlogged(
+            reason_code=reason,
+            subject=subject,
+            body=body,
+            addresses=addresses,
+            forwarders=self.config.forwarders,
+            methods=methods,
+            categories=categories,
+            channels_for=getattr(self.context, "channels_for", None),
+            category_for=getattr(self.context, "category_for", None),
+            today=self._now().date(),
+            ask_model=ask,
+            remember_category=getattr(self.context, "remember_category", None),
+            expense_records=getattr(self.context, "expense_records", None),
+            stop_keyword=getattr(self.context, "stop_shop_keyword", None),
+            fx_fetch=self.fx_fetch,
+        )
+
+    def _finish(self, message_id: str, diagnosis: Diagnosis, text: str, *, tell: bool) -> None:
+        ready = replace(diagnosis, status=STATUS_APPROVED, notice=text, approve=False)
+        self._save_diagnosis(message_id, ready)
+        self._mark_fixed(message_id, ready)
+        if not tell or not text:
+            return
+        self._tell(text)
+        self._save_diagnosis(message_id, replace(ready, told=True))
+
+    def _send_notice_once(self, message_id: str, diagnosis: Diagnosis) -> None:
+        if diagnosis.told or not diagnosis.notice:
+            return
+        self._tell(diagnosis.notice)
+        self._save_diagnosis(message_id, replace(diagnosis, told=True))
+
+    def _mark_fixed(self, message_id: str, diagnosis: Diagnosis) -> None:
+        marker = self.mark_eval
+        entry_id = diagnosis.proposal.entry_id if diagnosis.proposal else ""
+        if marker is None or not entry_id:
+            return
+        try:
+            marker(message_id, entry_id)
+        except Exception:
+            LOGGER.exception("Could not mark the Eval Log row as fixed. The expense row was not written again.")
+
+    def _still_unlogged(self, message_id: str) -> bool:
+        reader = self.eval_rows
+        if reader is None:
+            return True
+        try:
+            rows = reader()
+        except Exception:
+            LOGGER.exception("Could not read Eval Log before approval.")
+            return False
+        return message_id in failed_message_ids(rows)
+
+    def _entry_state(self, entry_id: str) -> tuple[bool, bool]:
+        reader = getattr(self.context, "expense_records", None)
+        if reader is None:
+            return False, True
+        try:
+            records = list(reader())
+        except Exception:
+            LOGGER.exception("Could not read expenses before logging an approved mail.")
+            return False, False
+        found = any(str(getattr(record, "entry_id", "") or "") == entry_id for record in records)
+        return found, True
+
+    def _eval_reason(self, message_id: str) -> str:
+        reader = self.eval_rows
+        if reader is None:
+            return ""
+        try:
+            rows = reader()
+        except Exception:
+            LOGGER.exception("Could not read Eval Log for a diagnosis.")
+            return ""
+        for row in parse_eval_rows(rows):
+            if row.message_id == message_id:
+                return row.reason
+        return ""
+
+    def _fetched_parts(self, message_id: str) -> tuple[str, str, tuple[str, ...]]:
+        fetched = self.mailbox.fetch(message_id)
+        subject = str(fetched[0] if fetched else "")
+        body = str(fetched[1] if len(fetched) > 1 else "")
+        addresses = tuple(fetched[2]) if len(fetched) > 2 else ()
+        return subject, body, addresses
+
+    def _load_diagnosis(self, message_id: str) -> Diagnosis | None:
+        if not valid_message_id(message_id):
+            return None
+        raw = self.state.get(diagnosis_key(message_id))
+        if not raw:
+            return None
+        return parse_diagnosis(raw)
+
+    def _save_diagnosis(self, message_id: str, diagnosis: Diagnosis) -> None:
+        encoded = diagnosis.to_json()
+        if "body" in json.loads(encoded):
+            raise RuntimeError("A diagnosis must not store the mail.")
+        self.state.set(diagnosis_key(message_id), encoded)
 
     def read_failed_mail(self, message_id: str) -> str:
         fetched = self.mailbox.fetch(message_id)
@@ -1213,6 +1585,18 @@ def attach_email(bot, settings, sheets) -> EmailService:
         writer=bot.log_email_row,
     )
     service.eval_log = sheets.append_eval_log
+    service.diagnosis_enabled = True
+    service.eval_rows = sheets.get_eval_log_rows
+    service.mark_eval = sheets.mark_eval_fixed
+
+    def ask(text: str, categories: tuple[str, ...]):
+        key = (getattr(settings, "openai_api_key", None) or "").strip()
+        model = getattr(settings, "openai_model", "") or ""
+        if not key or not model:
+            raise RuntimeError("The model is not configured.")
+        return AIInterpreter(key, model).read_unlogged_mail(text, categories)
+
+    service.ask_model = ask
     bot.email_service = service
     return service
 

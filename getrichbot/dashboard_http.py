@@ -25,6 +25,7 @@ from getrichbot.dashboard_auth import (
 )
 from getrichbot.dashboard_expense import command_reply, submit_callback, submit_text, text_is_command, text_is_sendable
 from getrichbot.dashboard_view import build_dashboard_payload, cards_scope_allowed, named_household_labels, recent_scope_allowed
+from getrichbot.eval_diagnosis import diagnoses_by_message
 from getrichbot.eval_log import failed_message_ids
 from getrichbot.eval_log import limit_mail_text
 from getrichbot.eval_log import remember_category_choice
@@ -165,6 +166,7 @@ class DashboardApp:
         self._changes_missing_logged = False
         self.gmail_push = None
         self.read_mail = None
+        self.email_service = None
         self._gmail_lock = threading.Lock()
         self._static = {
             path: (content_type, file_path.read_bytes())
@@ -204,6 +206,8 @@ class DashboardApp:
             return self._dashboard(normalized, query)
         if method == "GET" and path == "/api/dashboard/eval-mail":
             return self._eval_mail(normalized, query)
+        if method == "POST" and path == "/api/dashboard/eval-diagnosis":
+            return self._eval_diagnosis(normalized, body)
         if method == "GET" and path == "/api/dashboard/changes":
             return self._changes(normalized, query)
         if method == "POST" and path == "/api/dashboard/edit":
@@ -889,6 +893,7 @@ class DashboardApp:
             LOGGER.warning("Dashboard could not read payment setup. Other sections are still shown.")
             cards_error = "Card setup could not be read. Nothing was changed."
         today = self.context.today() if self.context.today is not None else datetime.now(SINGAPORE_TZ).date()
+        state_rows = self._state_rows()
         payload = build_dashboard_payload(
             viewer_label=label,
             scope=scope,
@@ -900,10 +905,11 @@ class DashboardApp:
             cards_scope=cards_scope,
             household_labels=self._household_labels(),
             missing_category=missing_category,
-            message_marks=self._message_marks(),
+            message_marks=marks_from_state_rows(state_rows),
             eval_rows=self._eval_rows(),
             cycle_offset=cycle_offset,
         )
+        self._attach_diagnoses(payload, state_rows)
         if change_mark is not None:
             payload["change_mark"] = change_mark
         return payload
@@ -925,6 +931,17 @@ class DashboardApp:
             return _json(200, {"ok": False, "message": "I could not read that mail."})
         if not allowed:
             return _json(200, {"ok": False, "message": "I could not read that mail."})
+        service = self.email_service
+        if service is not None and hasattr(service, "open_unlogged"):
+            try:
+                opened = service.open_unlogged(message_id)
+            except Exception:
+                LOGGER.exception("Dashboard could not read that one mail. The rest of Eval is unchanged.")
+                return _json(200, {"ok": False, "message": "I could not read that mail."})
+            if not isinstance(opened, dict) or not opened.get("ok"):
+                message = opened.get("message") if isinstance(opened, dict) else ""
+                return _json(200, {"ok": False, "message": message or "I could not read that mail."})
+            return _json(200, opened)
         reader = self.read_mail
         if reader is None:
             return _json(200, {"ok": False, "message": "I could not read that mail."})
@@ -934,6 +951,60 @@ class DashboardApp:
             LOGGER.exception("Dashboard could not read that one mail. The rest of Eval is unchanged.")
             return _json(200, {"ok": False, "message": "I could not read that mail."})
         return _json(200, {"ok": True, "body": limit_mail_text(str(body or ""))})
+
+    def _eval_diagnosis(self, headers: dict[str, str], body: bytes) -> tuple[int, list[tuple[str, str]], bytes]:
+        identity = self._identity_from_headers(headers)
+        if identity is None:
+            return _json(401, {"ok": False, "error": "locked"})
+        label = self.context.label_for_user(identity.user_id)
+        if label is None:
+            return _json(401, {"ok": False, "error": "not_allowed"})
+        payload = _json_object(body)
+        if payload is None:
+            return _json(400, {"ok": False, "error": "invalid"})
+        message_id = payload.get("id")
+        action = payload.get("action")
+        if not isinstance(message_id, str) or action not in {"approve", "dismiss"}:
+            return _json(400, {"ok": False, "error": "invalid"})
+        service = self.email_service
+        if service is None:
+            return _json(200, {"ok": False, "message": "I could not update that mail. I did not log it."})
+        try:
+            if action == "approve":
+                result = service.approve_diagnosis(message_id)
+            else:
+                result = service.dismiss_diagnosis(message_id)
+        except Exception:
+            LOGGER.exception("Dashboard could not update that mail diagnosis.")
+            return _json(200, {"ok": False, "message": "I could not update that mail. I did not log it."})
+        if not getattr(result, "ok", False):
+            return _json(200, {"ok": False, "message": getattr(result, "message", "") or "I did not log this mail."})
+        scope = payload.get("scope", "both")
+        cards_scope = payload.get("cards", "mine")
+        if not isinstance(scope, str) or not isinstance(cards_scope, str):
+            return _json(200, {"ok": True, "message": result.message})
+        if not recent_scope_allowed(scope, self._household_labels()) or not cards_scope_allowed(cards_scope, self._household_labels()):
+            return _json(200, {"ok": True, "message": result.message})
+        try:
+            dashboard = self._read_sheet(label, scope, cards_scope, _missing_category_flag(payload.get("missing")))
+        except Exception:
+            LOGGER.exception("The mail was updated, but the dashboard could not be read again.")
+            return _json(200, {"ok": True, "message": result.message})
+        dashboard["ok"] = True
+        dashboard["message"] = result.message
+        return _json(200, dashboard)
+
+    def _attach_diagnoses(self, payload: dict, rows: list[list[str]]) -> None:
+        by_message = diagnoses_by_message(rows)
+        emails = payload.get("agent_eval", {}).get("emails")
+        if not isinstance(emails, list):
+            return
+        for email in emails:
+            if not isinstance(email, dict):
+                continue
+            found = by_message.get(str(email.get("message_id") or ""))
+            if found:
+                email["diagnosis"] = found
 
     def _eval_rows(self) -> list[list[str]]:
         sheets = self.context.sheets
@@ -954,19 +1025,18 @@ class DashboardApp:
             return []
         return rows
 
-    def _message_marks(self) -> dict[str, str]:
-        """Bot State marks for the status dots. A failed read leaves every row unmarked."""
+    def _state_rows(self) -> list[list[str]]:
         reader = getattr(self.context.sheets, "get_state_rows", None)
         if reader is None:
-            return {}
+            return []
         try:
             rows = reader(self.context.bot_state_sheet)
         except Exception:
-            LOGGER.warning("Dashboard could not read message marks. Rows are shown without a status dot.")
-            return {}
+            LOGGER.warning("Dashboard could not read Bot State. Rows are shown without a status dot.")
+            return []
         if not isinstance(rows, list):
-            return {}
-        return marks_from_state_rows(rows)
+            return []
+        return rows
 
     def _household_labels(self) -> tuple[str, ...]:
         ordered = named_household_labels(self.context.household_order)

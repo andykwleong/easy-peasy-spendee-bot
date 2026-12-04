@@ -118,6 +118,23 @@ main { padding: 22px 0 48px; }
 h2 { font-size: 1.7rem; letter-spacing: -0.03em; }
 .sub { color: var(--muted); max-width: 62ch; margin-top: 4px; }
 .filters { display: flex; gap: 8px; flex-wrap: wrap; }
+.person-totals { display: flex; gap: 18px; flex-wrap: wrap; margin: 0 0 16px; }
+.person-total { margin: 0; display: flex; gap: 8px; align-items: baseline; }
+.person-total span { color: var(--muted); font-weight: 700; }
+.amount-btn {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 750;
+  padding: 0;
+  min-height: 0;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.amount-btn[aria-expanded="true"] { color: var(--green); }
+.month-detail td { background: #f7f3ea; }
 .chip[aria-pressed="true"] { background: var(--green); color: white; border-color: var(--green); }
 .page-head.recent-head { align-items: flex-start; }
 .tx-title { display: grid; gap: 8px; flex: 1; min-width: min(100%, 520px); }

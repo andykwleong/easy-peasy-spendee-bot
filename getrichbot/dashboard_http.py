@@ -321,8 +321,15 @@ class DashboardApp:
         cards_scope = query.get("cards", "mine")
         if not cards_scope_allowed(cards_scope, self._household_labels()):
             return _json(400, {"ok": False, "error": "cards"})
+        cycle_offset = cycle_offset_from_value(query.get("cycle"))
         try:
-            payload = self._read_sheet(label, scope, cards_scope, _missing_category_flag(query.get("missing")))
+            payload = self._read_sheet(
+                label,
+                scope,
+                cards_scope,
+                _missing_category_flag(query.get("missing")),
+                cycle_offset,
+            )
         except ValueError:
             return _json(400, {"ok": False, "error": "cards"})
         except Exception:
@@ -378,6 +385,7 @@ class DashboardApp:
             return _json(400, {"ok": False, "error": "invalid"})
         if not recent_scope_allowed(scope, self._household_labels()) or not cards_scope_allowed(cards_scope, self._household_labels()):
             return _json(400, {"ok": False, "error": "scope"})
+        cycle_offset = cycle_offset_from_value(payload.get("cycle"))
         try:
             result = self._write_edit(
                 label,
@@ -389,6 +397,7 @@ class DashboardApp:
                 scope,
                 cards_scope,
                 missing_category,
+                cycle_offset,
             )
         except ValueError:
             return _json(400, {"ok": False, "error": "cards"})
@@ -413,6 +422,7 @@ class DashboardApp:
         scope: str,
         cards_scope: str,
         missing_category: bool = False,
+        cycle_offset: int = 0,
     ) -> tuple[int, dict] | None:
         with self._sheet_lock:
             records = self.context.sheets.get_expense_records(self.context.raw_sheet)
@@ -461,6 +471,7 @@ class DashboardApp:
                     payment_config,
                     record,
                     kind,
+                    cycle_offset,
                 )
             if field in {"card", "channel"} and payment_config is None:
                 return 400, {
@@ -527,7 +538,7 @@ class DashboardApp:
                 showed_payment=planned.touch_payment,
             )
             try:
-                dashboard = self._read_sheet_unlocked(label, scope, cards_scope, missing_category)
+                dashboard = self._read_sheet_unlocked(label, scope, cards_scope, missing_category, cycle_offset)
             except ValueError:
                 raise
             except Exception:
@@ -553,6 +564,7 @@ class DashboardApp:
                     cards_scope=cards_scope,
                     household_labels=self._household_labels(),
                     missing_category=missing_category,
+                    cycle_offset=cycle_offset,
                 )
                 if mark_after_write is not None:
                     dashboard["change_mark"] = mark_after_write
@@ -572,6 +584,7 @@ class DashboardApp:
         payment_config,
         record,
         kind: str,
+        cycle_offset: int = 0,
     ) -> tuple[int, dict]:
         """Move one purchase between Raw Expenses and Card Usage.
 
@@ -672,7 +685,7 @@ class DashboardApp:
             entry_id=entry_id,
         )
         try:
-            dashboard = self._read_sheet_unlocked(label, scope, cards_scope, missing_category)
+            dashboard = self._read_sheet_unlocked(label, scope, cards_scope, missing_category, cycle_offset)
         except ValueError:
             raise
         except Exception:
@@ -688,6 +701,7 @@ class DashboardApp:
                 cards_scope=cards_scope,
                 household_labels=self._household_labels(),
                 missing_category=missing_category,
+                cycle_offset=cycle_offset,
             )
             mark_after_write = _sheet_change_mark(self.context.sheets)
             if mark_after_write is not None:
@@ -776,8 +790,17 @@ class DashboardApp:
             return _json(400, {"ok": False, "error": "invalid"})
         if not recent_scope_allowed(scope, self._household_labels()) or not cards_scope_allowed(cards_scope, self._household_labels()):
             return _json(400, {"ok": False, "error": "scope"})
+        cycle_offset = cycle_offset_from_value(payload.get("cycle"))
         try:
-            result = self._write_delete(label, entry_id.strip(), source, scope, cards_scope, missing_category)
+            result = self._write_delete(
+                label,
+                entry_id.strip(),
+                source,
+                scope,
+                cards_scope,
+                missing_category,
+                cycle_offset,
+            )
         except ValueError:
             return _json(400, {"ok": False, "error": "cards"})
         except Exception:
@@ -800,6 +823,7 @@ class DashboardApp:
         scope: str,
         cards_scope: str,
         missing_category: bool = False,
+        cycle_offset: int = 0,
     ) -> tuple[int, dict] | None:
         with self._sheet_lock:
             if source == "expense":
@@ -819,7 +843,7 @@ class DashboardApp:
                 deleted = self.context.sheets.delete_entry_by_id(self.context.card_usage_sheet, record.entry_id)
                 if not deleted:
                     return None
-            dashboard = self._read_sheet_unlocked(label, scope, cards_scope, missing_category)
+            dashboard = self._read_sheet_unlocked(label, scope, cards_scope, missing_category, cycle_offset)
         dashboard["ok"] = True
         dashboard["message"] = "Deleted that row."
         return 200, dashboard
@@ -836,11 +860,25 @@ class DashboardApp:
             timeout_seconds=timeout_seconds,
         )
 
-    def _read_sheet(self, label: str, scope: str, cards_scope: str = "mine", missing_category: bool = False) -> dict:
+    def _read_sheet(
+        self,
+        label: str,
+        scope: str,
+        cards_scope: str = "mine",
+        missing_category: bool = False,
+        cycle_offset: int = 0,
+    ) -> dict:
         with self._sheet_lock:
-            return self._read_sheet_unlocked(label, scope, cards_scope, missing_category)
+            return self._read_sheet_unlocked(label, scope, cards_scope, missing_category, cycle_offset)
 
-    def _read_sheet_unlocked(self, label: str, scope: str, cards_scope: str, missing_category: bool = False) -> dict:
+    def _read_sheet_unlocked(
+        self,
+        label: str,
+        scope: str,
+        cards_scope: str,
+        missing_category: bool = False,
+        cycle_offset: int = 0,
+    ) -> dict:
         change_mark = _sheet_change_mark(self.context.sheets)
         records = self.context.sheets.get_expense_records(self.context.raw_sheet)
         card_usage = self.context.sheets.get_card_usage_records(self.context.card_usage_sheet)
@@ -869,6 +907,7 @@ class DashboardApp:
             missing_category=missing_category,
             message_marks=marks_from_state_rows(state_rows),
             eval_rows=self._eval_rows(),
+            cycle_offset=cycle_offset,
         )
         self._attach_diagnoses(payload, state_rows)
         if change_mark is not None:
@@ -1148,6 +1187,15 @@ def _now() -> int:
 def _request_is_https(headers) -> bool:
     forwarded = headers.get("X-Forwarded-Proto", "")
     return forwarded.split(",")[0].strip().lower() == "https"
+
+
+def cycle_offset_from_value(value: object) -> int:
+    """Current cycle is 0. Previous cycle is -1. Anything else stays on the current cycle."""
+    if isinstance(value, str) and value in {"0", "-1"}:
+        return int(value)
+    if isinstance(value, int) and not isinstance(value, bool) and value in {0, -1}:
+        return value
+    return 0
 
 
 def _split_target(target: str) -> tuple[str, dict[str, str]]:

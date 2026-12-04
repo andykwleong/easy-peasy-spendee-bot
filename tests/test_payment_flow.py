@@ -6,7 +6,7 @@ from decimal import Decimal
 
 from getrichbot.bot import FinanceBot, PendingExpense
 from getrichbot.cards import parse_payment_config
-from getrichbot.models import ExpenseDraft
+from getrichbot.models import ExpenseDraft, ExpenseRecord
 
 
 class Settings:
@@ -53,7 +53,26 @@ class Sheets:
         self.card_usage_rows.append(row)
 
     def get_expense_records(self, sheet_name):
-        return []
+        return [
+            ExpenseRecord(
+                row_number=index + 2,
+                entry_id=row.entry_id,
+                timestamp=row.timestamp.strftime("%H:%M:%S"),
+                expense_date=row.timestamp.strftime("%Y-%m-%d"),
+                month=row.timestamp.strftime("%Y-%m"),
+                logged_by=row.logged_by,
+                raw_input=row.raw_input,
+                amount=row.amount,
+                category=row.category,
+                description=row.description,
+                input_type=row.input_type,
+                status=row.status,
+                transaction_type=row.transaction_type,
+                payment_method=row.payment_method,
+                payment_owner=row.payment_owner,
+            )
+            for index, row in enumerate(self.rows)
+        ]
 
     def get_card_usage_records(self, sheet_name):
         return []
@@ -362,3 +381,23 @@ class TestPaymentFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sheets.rows[0].category, "Shopping - My wife")
         self.assertEqual(sheets.rows[0].payment_owner, "Me")
         self.assertEqual(sheets.rows[0].payment_method, "Citi Rewards")
+
+    async def test_typed_entry_matching_an_earlier_row_is_still_held(self):
+        sheets = Sheets()
+        bot = TestFinanceBot(Settings(), sheets)
+        update = Update("food 20")
+
+        await bot.handle_text(update, None)
+        callback_data = update.message.markups[0].inline_keyboard[0][0].callback_data
+        await bot.handle_payment_method_callback(CallbackUpdate(callback_data), None)
+        self.assertEqual(len(sheets.rows), 1)
+        bot.recent_logged.clear()
+
+        again = Update("food 20")
+        await bot.handle_text(again, None)
+        again_data = again.message.markups[0].inline_keyboard[0][0].callback_data
+        held = CallbackUpdate(again_data)
+        await bot.handle_payment_method_callback(held, None)
+
+        self.assertEqual(len(sheets.rows), 1)
+        self.assertIn("Possible duplicate found:", held.callback_query.message.replies[-1])

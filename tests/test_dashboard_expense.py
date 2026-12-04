@@ -406,6 +406,43 @@ class DashboardExpenseTests(unittest.TestCase):
         self.assertEqual(sheets.rows, [])
         self.assertEqual(sheets.keywords, [])
 
+    def test_dashboard_box_entry_matching_an_earlier_row_is_still_held(self):
+        app, sheets, bot = app_for()
+        status, body = post(app, 111, {"text": "lunch 23.40"})
+        self.assertEqual(status, 200)
+        chosen = post(app, 111, {"callback": body["replies"][0]["buttons"][0]["callback"]})
+        self.assertEqual(chosen[0], 200)
+        self.assertEqual(len(sheets.rows), 1)
+        row = sheets.rows[0]
+        sheets.records.append(
+            ExpenseRecord(
+                row_number=2,
+                entry_id=row.entry_id,
+                timestamp=row.timestamp.strftime("%H:%M:%S"),
+                expense_date=row.timestamp.strftime("%Y-%m-%d"),
+                month=row.timestamp.strftime("%Y-%m"),
+                logged_by=row.logged_by,
+                raw_input=row.raw_input,
+                amount=row.amount,
+                category=row.category,
+                description=row.description,
+                input_type=row.input_type,
+                status=row.status,
+                transaction_type=row.transaction_type,
+                payment_method=row.payment_method,
+                payment_owner=row.payment_owner,
+            )
+        )
+        bot.recent_logged.clear()
+
+        again_status, again = post(app, 111, {"text": "lunch 23.40"})
+        self.assertEqual(again_status, 200)
+        held = post(app, 111, {"callback": again["replies"][0]["buttons"][0]["callback"]})
+
+        self.assertEqual(held[0], 200)
+        self.assertEqual(len(sheets.rows), 1)
+        self.assertIn("Possible duplicate found:", held[1]["replies"][0]["text"])
+
 
 def _email_row() -> ExpenseRecord:
     return ExpenseRecord(

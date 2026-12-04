@@ -26,6 +26,7 @@ from getrichbot.eval_diagnosis import CODE_FIXES
 from getrichbot.eval_diagnosis import MAIL_GONE
 from getrichbot.eval_diagnosis import OPENAI_UNAVAILABLE
 from getrichbot.eval_diagnosis import KANJI_AMOUNT_MARK
+from getrichbot.eval_diagnosis import NEARBY_FOREIGN
 from getrichbot.eval_diagnosis import YEN_SIGN_UNCLEAR
 from getrichbot.eval_diagnosis import cursor_prompt
 from getrichbot.eval_diagnosis import diagnose_unlogged
@@ -39,6 +40,8 @@ from test_dashboard_http import app_for
 from test_dashboard_http import body_json
 from test_dashboard_http import sign_webapp
 from test_email_mail import FIXTURE_A
+from test_email_mail import FIXTURE_B
+from test_email_mail import fx_cards
 from test_email_mail import FOODPANDA_BODY
 from test_email_mail import PURCHASE_SUBJECT
 from test_email_mail import STATEMENT_SUBJECT
@@ -370,6 +373,88 @@ class CheckTests(unittest.TestCase):
                 self.assertNotIn("S$", diagnosis.what_i_will_do)
                 self.assertNotEqual(diagnosis.proposal.sgd_amount if diagnosis.proposal else "", "1200.00")
                 self.assertNotEqual(diagnosis.proposal.currency if diagnosis.proposal else "", "SGD")
+
+    def test_a_foreign_mark_near_an_unmarked_amount_is_not_singapore_dollars(self):
+        methods = (PaymentMethod("Sample Visa", "Me", "Credit Card", "Calendar", 1, "4634"),)
+        mails = (
+            "Card ending 4634. Amount (USD): 20.00 at SHOP",
+            "Card ending 4634. Currency: USD\nAmount: 20.00",
+            "Card ending 4634. Amount: 20.00\nCurrency: MYR",
+            "Card ending 4634. Currency: JPY\nAmount: 1,200",
+            "Card ending 4634. Amount (¥):\n1,200",
+            "Card ending 4634. Amount: 20.00 at SHOP\n\nCurrency: USD",
+        )
+        for mail in mails:
+            amount = "1200.00" if "1,200" in mail else "20.00"
+            for stated in ("", "SGD"):
+                outcome, calls = _diagnose(
+                    mail,
+                    _read(amount=amount, currency=stated, expense_date="2026-11-21", shop="SHOP", card_last4="4634"),
+                    methods=methods,
+                )
+                diagnosis = outcome.diagnosis
+                self.assertEqual(len(calls), 1, mail)
+                self.assertFalse(diagnosis.approve, (mail, stated))
+                self.assertEqual(diagnosis.failed_check, NEARBY_FOREIGN, (mail, stated))
+                self.assertNotIn(f"S${amount}", diagnosis.what_i_will_do)
+                self.assertNotEqual(diagnosis.proposal.sgd_amount if diagnosis.proposal else "", amount)
+
+    def test_an_sgd_mark_or_a_real_foreign_amount_still_approves(self):
+        clear_rate_cache()
+        methods = (PaymentMethod("Sample Visa", "Me", "Credit Card", "Calendar", 1, "4634"),)
+        kept = (
+            ("A transaction of S$26.70 was made at KOPI on 27/11/26 card ending 4634", "26.70", "KOPI"),
+            ("Card ending 4634. Amount: S$12.00 at SHOP. Win ¥1,200 vouchers!", "12.00", "SHOP"),
+            ("Card ending 4634. Amount: SGD 10.78 (JPY ¥1,200)", "10.78", "SHOP"),
+            ("Card ending 4634. Amount: S$12.00 ¥1,200 at SHOP", "12.00", "SHOP"),
+            ("Card ending 4634. Amount: 20.00 at SHOP\nThanks for shopping\nCurrency: USD", "20.00", "SHOP"),
+        )
+        for mail, amount, shop in kept:
+            for stated in ("", "SGD"):
+                outcome, _calls = _diagnose(
+                    mail,
+                    _read(amount=amount, currency=stated, expense_date="2026-11-21", shop=shop, card_last4="4634"),
+                    methods=methods,
+                )
+                diagnosis = outcome.diagnosis
+                self.assertTrue(diagnosis.approve, (mail, stated))
+                self.assertEqual(diagnosis.proposal.currency, "SGD", (mail, stated))
+                self.assertEqual(diagnosis.proposal.sgd_amount, amount, (mail, stated))
+                self.assertIn(f"S${amount}", diagnosis.what_i_will_do)
+
+        def fetch(url):
+            if "/myr/" in url:
+                return '{"date":"2026-11-21","base":"MYR","quote":"SGD","rate":0.31325}'
+            raise AssertionError(url)
+
+        grabbed, _calls = _diagnose(
+            "Card ending 4634. Amount: MYR 45.00 at GRAB",
+            _read(amount="45.00", currency="", expense_date="2026-11-21", shop="GRAB", card_last4="4634"),
+            methods=methods,
+            fx_fetch=fetch,
+        )
+        self.assertTrue(grabbed.diagnosis.approve)
+        self.assertEqual(grabbed.diagnosis.proposal.currency, "MYR")
+        self.assertEqual(grabbed.diagnosis.proposal.sgd_amount, "14.55")
+
+        citi, _calls = _diagnose(FIXTURE_A, _read(amount="1.00"), methods=fx_cards().payment_methods, fx_fetch=_rates)
+        self.assertTrue(citi.diagnosis.approve)
+        self.assertEqual(citi.diagnosis.proposal.sgd_amount, "138.41")
+        self.assertEqual(citi.diagnosis.proposal.currency, "MYR")
+
+        hsbc, _calls = _diagnose(FIXTURE_B, _read(amount="1.00"), methods=fx_cards().payment_methods, fx_fetch=_rates)
+        self.assertTrue(hsbc.diagnosis.approve)
+        self.assertEqual(hsbc.diagnosis.proposal.sgd_amount, "126.32")
+        self.assertEqual(hsbc.diagnosis.proposal.currency, "THB")
+
+        unclear, _calls = _diagnose(
+            "Card ending 4634. XJPY ¥1,200 at SHOP",
+            _read(amount="1200.00", currency="JPY", expense_date="2026-11-21", shop="SHOP", card_last4="4634"),
+            methods=methods,
+        )
+        self.assertFalse(unclear.diagnosis.approve)
+        self.assertEqual(unclear.diagnosis.failed_check, YEN_SIGN_UNCLEAR)
+        self.assertNotIn("S$1200.00", unclear.diagnosis.what_i_will_do)
 
 
 class PromptTests(unittest.TestCase):

@@ -34,6 +34,7 @@ from getrichbot.eval_log import plain_reason
 from getrichbot.eval_log import valid_message_id
 from getrichbot.fx import RateUnavailable
 from getrichbot.fx import UnknownCurrency
+from getrichbot.fx import _ISO
 from getrichbot.fx import estimate_sgd
 from getrichbot.fx import read_money
 from getrichbot.models import PAYNOW_METHOD
@@ -53,6 +54,10 @@ OPENAI_UNAVAILABLE = "I could not check this mail just now."
 MAIL_GONE = "That mail is no longer in Gmail. I did not log an amount."
 YEN_SIGN_UNCLEAR = "The mail shows a yen sign. I cannot tell JPY from CNY, so I will not log it."
 KANJI_AMOUNT_MARK = "The amount is written with 円 or 元. I will not guess JPY or CNY, so I will not log it."
+NEARBY_FOREIGN = (
+    "The mail mentions another currency near the amount, but the amount is not marked as Singapore dollars. "
+    "I will not guess, so I will not log it."
+)
 REPO = "andykwleong/easy-peasy-spendee-bot"
 DIAGNOSE_REASONS = frozenset(
     {
@@ -601,6 +606,8 @@ def _check_model_proposal(
     if currency in {"", "SGD"} and _amount_next_to_yen_mark(mail_text, amount):
         sentence = YEN_SIGN_UNCLEAR if _written_yen_codes(mail_text, amount) is not None else KANJI_AMOUNT_MARK
         return _yen_sign_refusal(proposal, reason_code, sentence)
+    if currency in {"", "SGD"} and _foreign_mark_near_unmarked_amount(mail_text, amount):
+        return _yen_sign_refusal(proposal, reason_code, NEARBY_FOREIGN)
     parsed_date = _parse_date(proposal.expense_date, today)
     sgd_amount = ""
     fx_note = ""
@@ -742,7 +749,19 @@ _AMOUNT_BODY = r"(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?"
 _YEN_BEFORE_RE = re.compile(rf"[¥￥]\s*{_AMOUNT_BODY}(?!\d)")
 _YEN_AFTER_RE = re.compile(rf"(?<![\d,.]){_AMOUNT_BODY}\s*[¥￥]")
 _KANJI_AFTER_RE = re.compile(rf"(?<![\d,.]){_AMOUNT_BODY}\s*[円元]")
-_YEN_CODE = r"(JPY|CNY)(?![A-Za-z0-9_])"
+_YEN_CODE = r"(?<![A-Za-z0-9_])(JPY|CNY)(?![A-Za-z0-9_])"
+_SGD_BEFORE_RE = re.compile(r"(?i)(?:(?<![A-Za-z])S\$|(?<![A-Za-z])SGD|(?<![A-Za-z])\$)\s*$")
+_SGD_AFTER_RE = re.compile(r"(?i)^\s*(?:S\$|SGD)(?![A-Za-z])")
+_FOREIGN_ISO_RE = re.compile(
+    r"(?<![A-Za-z])(?:"
+    + "|".join(sorted((code for code in _ISO if code != "SGD"), key=len, reverse=True))
+    + r")(?![A-Za-z])"
+)
+_FOREIGN_SIGN_RE = re.compile(
+    r"US\$|HK\$|NT\$|A\$|(?<![A-Za-z])RM(?![A-Za-z])|[¥￥円元€£]"
+    r"|(?<![A-Za-z])(?:yens?|bahts?|ringgits?|euros?|pounds?|rmb)(?![A-Za-z])",
+    re.IGNORECASE,
+)
 
 
 def _amount_from_match(match: re.Match[str]) -> Decimal:
@@ -763,9 +782,73 @@ def _matches_for_amount(text: str, amount: Decimal | None, patterns) -> list[re.
     return found
 
 
+def _amount_spans(text: str, amount: Decimal | None) -> list[tuple[int, int]]:
+    if amount is None:
+        return []
+    target = amount.quantize(Decimal("0.01"))
+    spans = []
+    for match in _NUMBER.finditer(text or ""):
+        try:
+            found = Decimal(match.group(0).replace(",", ""))
+        except InvalidOperation:
+            continue
+        if found == target:
+            spans.append((match.start(), match.end()))
+    return spans
+
+
+def _sgd_mark_before(text: str, start: int) -> bool:
+    return _SGD_BEFORE_RE.search(text[max(0, start - 12) : start]) is not None
+
+
+def _sgd_mark_beside(text: str, amount: Decimal | None) -> bool:
+    for start, end in _amount_spans(text, amount):
+        if _sgd_mark_before(text, start) or _SGD_AFTER_RE.match(text[end : end + 12]):
+            return True
+    return False
+
+
+def _line_window(text: str, index: int) -> str:
+    lines = (text or "").splitlines()
+    if not lines:
+        return ""
+    line_index = (text or "").count("\n", 0, index)
+    if line_index >= len(lines):
+        line_index = len(lines) - 1
+
+    def nearest(step: int) -> str:
+        cursor = line_index + step
+        while 0 <= cursor < len(lines):
+            if lines[cursor].strip():
+                return lines[cursor]
+            cursor += step
+        return ""
+
+    return "\n".join(part for part in (nearest(-1), lines[line_index], nearest(1)) if part)
+
+
+def _window_has_foreign_mark(window: str) -> bool:
+    return _FOREIGN_ISO_RE.search(window) is not None or _FOREIGN_SIGN_RE.search(window) is not None
+
+
+def _foreign_mark_near_unmarked_amount(text: str, amount: Decimal | None) -> bool:
+    if _sgd_mark_beside(text, amount):
+        return False
+    return any(_window_has_foreign_mark(_line_window(text, start)) for start, _end in _amount_spans(text, amount))
+
+
+def _yen_sign_matches(text: str, amount: Decimal | None) -> list[re.Match[str]]:
+    matches = _matches_for_amount(text, amount, (_YEN_BEFORE_RE,))
+    for match in _matches_for_amount(text, amount, (_YEN_AFTER_RE,)):
+        if _sgd_mark_before(text, match.start()):
+            continue
+        matches.append(match)
+    return matches
+
+
 def _written_yen_codes(text: str, amount: Decimal | None = None) -> tuple[str, ...] | None:
     """JPY or CNY written next to the yen-sign amount, or None when that amount has no yen sign."""
-    matches = _matches_for_amount(text, amount, (_YEN_BEFORE_RE, _YEN_AFTER_RE))
+    matches = _yen_sign_matches(text, amount)
     if not matches:
         return None
     found: list[str] = []
@@ -781,7 +864,7 @@ def _amount_before_kanji(text: str, amount: Decimal | None) -> bool:
 
 
 def _amount_next_to_yen_mark(text: str, amount: Decimal | None) -> bool:
-    return bool(_matches_for_amount(text, amount, (_YEN_BEFORE_RE, _YEN_AFTER_RE, _KANJI_AFTER_RE)))
+    return bool(_yen_sign_matches(text, amount) or _matches_for_amount(text, amount, (_KANJI_AFTER_RE,)))
 
 
 def _codes_beside_yen_amount(text: str, start: int, end: int) -> list[str]:

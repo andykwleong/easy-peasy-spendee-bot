@@ -306,10 +306,18 @@ def _category_amount(
                 "shop": record.description or record.raw_input,
                 "date": record.expense_date,
                 "amount": _money(record.amount),
+                "payment_method": _month_payment_method(record),
             }
             for record in matched
         ],
     }
+
+
+def _month_payment_method(record: ExpenseRecord) -> str:
+    """Card name already stored on this Raw Expenses row. Income has none."""
+    if _expense_kind(record) == "income" or _is_income_category(record.category):
+        return ""
+    return (record.payment_method or "").strip()
 
 
 def _cards_title(cycle_offset: int) -> str:

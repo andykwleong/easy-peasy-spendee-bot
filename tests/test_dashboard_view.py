@@ -800,6 +800,37 @@ class DashboardViewTests(unittest.TestCase):
         self.assertEqual(total_for(no_cards, "FX"), "0.00")
         self.assertEqual(len(no_cards["person_totals"]), 2)
 
+    def test_missing_card_setup_hides_totals_and_a_person_with_no_cards_shows_zero(self):
+        hidden = build_dashboard_payload(
+            viewer_label="Alex",
+            scope="both",
+            records=[],
+            card_usage=[],
+            payment_config=None,
+            today=date(2026, 9, 26),
+            household_labels=("Alex", "Sam"),
+            cards_error="Card setup could not be read. Nothing was changed.",
+        )
+        no_cards = build_dashboard_payload(
+            viewer_label="Alex",
+            scope="both",
+            records=[],
+            card_usage=[],
+            payment_config=parse_payment_config(
+                [
+                    ["Payment Method", "Owner", "Type", "Cycle Type", "Cycle Start Day", "Active"],
+                    ["Sample Visa", "Alex", "Credit Card", "Calendar", "1", "TRUE"],
+                ],
+                [["Payment Method", "Owner", "Category", "Limit Amount", "Active"]],
+            ),
+            today=date(2026, 9, 26),
+            household_labels=("Alex", "Sam"),
+        )
+
+        self.assertEqual(hidden["person_totals"], [])
+        fx = next(item for item in no_cards["person_totals"] if item["label"] == "FX")
+        self.assertEqual(fx["spent"], "0.00")
+
     def test_month_category_rows_add_up_to_the_cell(self):
         configure_category_config(
             {

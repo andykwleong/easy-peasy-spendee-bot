@@ -327,19 +327,19 @@ def _person_totals(
     cycle_offset: int,
 ) -> list[dict]:
     """Spent total for each household person, from that person's credit cards only."""
+    if payment_config is None:
+        return []
     totals: list[dict] = []
     for person in person_filter_labels(labels):
-        spent = Decimal("0")
-        if payment_config is not None:
-            items = build_card_summary(
-                payment_config,
-                records,
-                person["scope"],
-                today,
-                card_usage,
-                cycle_offset=cycle_offset,
-            )
-            spent = sum((item.total_spend for item in items), Decimal("0"))
+        items = build_card_summary(
+            payment_config,
+            records,
+            person["scope"],
+            today,
+            card_usage,
+            cycle_offset=cycle_offset,
+        )
+        spent = sum((item.total_spend for item in items), Decimal("0"))
         totals.append({"label": person["label"], "scope": person["scope"], "spent": _money(spent)})
     return totals
 

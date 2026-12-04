@@ -260,7 +260,13 @@ def choose_channel(shop: str, channels: tuple[str, ...]) -> str | None:
     return None
 
 
-def build_expense_row(decision: EmailDecision, *, chat_id: int | str, now: datetime) -> ExpenseRow:
+def build_expense_row(
+    decision: EmailDecision,
+    *,
+    chat_id: int | str,
+    now: datetime,
+    entry_id: str = "",
+) -> ExpenseRow:
     expense_date = decision.expense_date or now.date()
     timestamp = datetime.combine(
         expense_date,
@@ -278,7 +284,7 @@ def build_expense_row(decision: EmailDecision, *, chat_id: int | str, now: datet
         description = f"{description} - {decision.fx_note}" if description else decision.fx_note
         raw_input = f"email: {shop_label} | {decision.fx_note}"[:180]
     return ExpenseRow(
-        entry_id=_entry_id(),
+        entry_id=entry_id or _entry_id(),
         timestamp=timestamp,
         logged_by=decision.logged_by,
         raw_input=raw_input,

@@ -1352,11 +1352,18 @@ function renderMonthTransactions(item, month) {
     const line = el("div", "card-tx-row");
     const shop = el("div", "card-tx-shop");
     shop.append(el("div", "merchant", entry.shop || "No description"));
-    shop.append(el("div", "tx-date", prettyDate(entry.date)));
+    shop.append(el("div", "tx-date", monthDateLine(entry)));
     line.append(shop, el("div", "amount", money(entry.amount)));
     list.append(line);
   });
   return list;
+}
+
+function monthDateLine(entry) {
+  const when = prettyDate(entry.date);
+  const card = String((entry && entry.payment_method) || "").trim();
+  if (!card) return when;
+  return when + " · " + card;
 }
 
 function totalRow(name, months, key, kind) {

@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 from unittest.mock import patch
 
 from getrichbot import categories
@@ -203,8 +204,8 @@ class DashboardViewTests(unittest.TestCase):
                     "category": "Income - Sample Pay",
                     "amount": "140.00",
                     "transactions": [
-                        {"shop": "Sample other pay", "date": "2026-09-20", "amount": "40.00"},
-                        {"shop": "Sample pay", "date": "2026-09-20", "amount": "100.00"},
+                        {"shop": "Sample other pay", "date": "2026-09-20", "amount": "40.00", "payment_method": ""},
+                        {"shop": "Sample pay", "date": "2026-09-20", "amount": "100.00", "payment_method": ""},
                     ],
                 }
             ],
@@ -903,6 +904,112 @@ class DashboardViewTests(unittest.TestCase):
                     "source": "test",
                 }
             )
+
+    def test_month_row_shows_the_stored_card_on_the_date_line(self):
+        today = date(2026, 12, 4)
+        records = [
+            expense(
+                "food1",
+                "42.50",
+                "Food",
+                expense_date="2026-12-02",
+                description="Sample Cafe",
+                payment_method="Sample Visa",
+                timestamp="12:00:00",
+            ),
+            expense(
+                "food2",
+                "24.00",
+                "Food",
+                expense_date="2026-12-03",
+                description="Sample Noodles",
+                payment_method="  Sample Plus  ",
+                timestamp="13:00:00",
+            ),
+            expense(
+                "food3",
+                "20.20",
+                "Food",
+                expense_date="2026-12-01",
+                description="Sample Bakery",
+                payment_method="   ",
+                timestamp="11:00:00",
+            ),
+            expense(
+                "pay1",
+                "100.00",
+                "Income - Sample Pay",
+                expense_date="2026-12-02",
+                description="Sample Pay",
+                payment_method="Sample Visa",
+                transaction_type="Income",
+            ),
+            expense(
+                "old",
+                "9.00",
+                "Food",
+                expense_date="2026-11-02",
+                description="Old food",
+                payment_method="Sample Gold",
+            ),
+        ]
+        usage = [
+            card_usage("card1", "50.00", "Sample Visa", usage_date="2026-12-02", description="Card only shop"),
+        ]
+        payload = build_dashboard_payload(
+            viewer_label="Alex",
+            scope="both",
+            records=records,
+            card_usage=usage,
+            payment_config=payment_config(),
+            today=today,
+            household_labels=("Alex", "Sam"),
+        )
+        december = next(month for month in payload["months"] if month["label"] == "December 2026")
+        food = next(item for item in december["expenses"] if item["category"] == "Food")
+        self.assertEqual(
+            [(row["shop"], row["date"], row["payment_method"], row["amount"]) for row in food["transactions"]],
+            [
+                ("Sample Noodles", "2026-12-03", "Sample Plus", "24.00"),
+                ("Sample Cafe", "2026-12-02", "Sample Visa", "42.50"),
+                ("Sample Bakery", "2026-12-01", "", "20.20"),
+            ],
+        )
+        self.assertEqual(sum(Decimal(row["amount"]) for row in food["transactions"]), Decimal(food["amount"]))
+        self.assertEqual(food["amount"], "86.70")
+        self.assertNotIn("Card only shop", [row["shop"] for row in food["transactions"]])
+        self.assertNotIn("Old food", [row["shop"] for row in food["transactions"]])
+        income = next(item for item in december["income"] if item["category"] == "Income - Sample Pay")
+        self.assertEqual(income["transactions"][0]["shop"], "Sample Pay")
+        self.assertEqual(income["transactions"][0]["payment_method"], "")
+        self.assertEqual(sum(Decimal(row["amount"]) for row in income["transactions"]), Decimal(income["amount"]))
+        visa = next(card for card in payload["cards"]["capped"] if card["name"] == "Sample Visa")
+        self.assertTrue(visa["transactions"])
+        self.assertTrue(all(set(row) == {"shop", "date", "amount"} for row in visa["transactions"]))
+
+        script = Path(__file__).resolve().parents[1].joinpath("getrichbot", "dashboard.js").read_text(encoding="utf-8")
+        self.assertIn('shop.append(el("div", "tx-date", monthDateLine(entry)));', script)
+        start = script.index("function monthDateLine")
+        fn = script[start:script.index("\nfunction ", start)].rstrip()
+        self.assertEqual(
+            fn,
+            "\n".join(
+                [
+                    "function monthDateLine(entry) {",
+                    "  const when = prettyDate(entry.date);",
+                    "  const card = String((entry && entry.payment_method) || \"\").trim();",
+                    "  if (!card) return when;",
+                    '  return when + " · " + card;',
+                    "}",
+                ]
+            ),
+        )
+        cards = script.split("function renderCardTransactions", 1)[1].split("function renderMonth", 1)[0]
+        self.assertNotIn("monthDateLine", cards)
+        self.assertNotIn("payment_method", cards)
+        opened = script.split("function renderMonthTransactions", 1)[1].split("function monthDateLine", 1)[0]
+        self.assertNotIn("fetch(", opened)
+        self.assertNotIn("loadDashboard", opened)
 
 
 if __name__ == "__main__":

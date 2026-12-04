@@ -764,6 +764,14 @@ _ANY_CASE_ISO_RE = re.compile(
     re.IGNORECASE,
 )
 _CAPITAL_ISO_RE = re.compile(r"(?<![A-Za-z])(?:" + "|".join(_CAPITAL_ISO_CODES) + r")(?![A-Za-z])")
+_ENGLISH_WORD_CODE_RE = "|".join(sorted(_ENGLISH_WORD_CODES))
+_ENGLISH_LABEL_RE = re.compile(
+    rf"(?i:(?<![A-Za-z])(?:currency|curr|ccy|cur)(?![A-Za-z]))\s*[:=]\s*"
+    rf"(?<![A-Za-z])(?:{_ENGLISH_WORD_CODE_RE})(?![A-Za-z])"
+)
+_ENGLISH_BRACKET_RE = re.compile(
+    rf"[([]\s*(?:{_ENGLISH_WORD_CODE_RE})\s*[\])]"
+)
 _FOREIGN_SIGN_RE = re.compile(
     r"US\$|HK\$|NT\$|A\$|(?<![A-Za-z])RM(?![A-Za-z])|[¥￥円元€£]"
     r"|(?<![A-Za-z])(?:yens?|bahts?|ringgits?|euros?|pounds?|rmb)(?![A-Za-z])",
@@ -838,6 +846,8 @@ def _window_has_foreign_mark(window: str) -> bool:
     return (
         _ANY_CASE_ISO_RE.search(window) is not None
         or _CAPITAL_ISO_RE.search(window) is not None
+        or _ENGLISH_LABEL_RE.search(window) is not None
+        or _ENGLISH_BRACKET_RE.search(window) is not None
         or _FOREIGN_SIGN_RE.search(window) is not None
     )
 

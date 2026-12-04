@@ -387,9 +387,22 @@ class CheckTests(unittest.TestCase):
             "Card ending 4634. Amount: 20.00\ncurrency: myr",
             "Card ending 4634. Amount (usd): 20.00 at SHOP",
             "Card ending 4634. Currency: CHF\nAmount: 20.00",
+            "Card ending 4634. Currency: MOP\nAmount: 100.00",
+            "Card ending 4634. Currency: RUB\nAmount: 100.00",
+            "Card ending 4634. Amount (MOP): 100.00 at SHOP",
+            "Card ending 4634. Currency: PEN\nAmount: 100.00",
+            "Card ending 4634. Currency: TRY\nAmount: 100.00",
+            "Card ending 4634. Amount (ALL): 100.00 at SHOP",
+            "Card ending 4634. Ccy=RUB\nAmount: 100.00",
+            "Card ending 4634. Amount: 100.00\n[RUB]",
         )
         for mail in mails:
-            amount = "1200.00" if "1,200" in mail else "20.00"
+            if "100.00" in mail:
+                amount = "100.00"
+            elif "1,200" in mail:
+                amount = "1200.00"
+            else:
+                amount = "20.00"
             for stated in ("", "SGD"):
                 outcome, calls = _diagnose(
                     mail,
@@ -421,6 +434,7 @@ class CheckTests(unittest.TestCase):
             ("Card ending 4634. Amount: 20.00 at SHOP\nPLEASE TRY AGAIN later.", "20.00", "SHOP"),
             ("Card ending 4634. Amount: 20.00 at SHOP\nTOP UP your card.", "20.00", "SHOP"),
             ("Card ending 4634. Currency: chf\nAmount: 20.00", "20.00", "SHOP"),
+            ("Card ending 4634. Currency: mop\nAmount: 100.00", "100.00", "SHOP"),
         )
         for mail, amount, shop in kept:
             for stated in ("", "SGD"):

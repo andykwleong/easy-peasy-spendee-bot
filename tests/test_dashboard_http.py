@@ -6,6 +6,7 @@ import json
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
@@ -1926,6 +1927,84 @@ class ClaimMoveTests(unittest.TestCase):
         self.assertEqual(sheets.appends, [])
         self.assertEqual(sheets.deletes, [])
         self.assertEqual(len(sheets.records), 1)
+
+
+class DashboardCycleHttpTests(unittest.TestCase):
+    def test_cycle_query_uses_previous_or_current_and_does_not_write(self):
+        app, sheets = app_for()
+        sheets.records.append(
+            ExpenseRecord(
+                row_number=3,
+                entry_id="aug001",
+                timestamp="09:00:00",
+                expense_date="2026-08-10",
+                month="2026-08",
+                logged_by="Alex",
+                raw_input="sample",
+                amount=Decimal("40.00"),
+                category="Food",
+                description="August shop",
+                input_type="text",
+                status="Confirmed",
+                transaction_type="Expense",
+                payment_method="Sample Visa",
+                payment_owner="Alex",
+            )
+        )
+        headers = {"X-Telegram-Init-Data": sign_webapp(111)}
+
+        def spend(query):
+            with patch("getrichbot.cards.card_use_warning", side_effect=AssertionError("reminder")):
+                status, _, payload = app.handle("GET", "/api/dashboard?" + query, headers, b"", secure=True)
+            self.assertEqual(status, 200)
+            body = body_json(payload)
+            visa = next(card for card in body["cards"]["capped"] if card["name"] == "Sample Visa")
+            return body, visa
+
+        current, current_visa = spend("scope=both&cards=Alex")
+        previous, previous_visa = spend("scope=both&cards=Alex&cycle=-1")
+        words, words_visa = spend("scope=Sam&cards=Alex&cycle=later")
+        number, number_visa = spend("scope=both&cards=Alex&cycle=1")
+        blank, blank_visa = spend("scope=both&cards=Alex&cycle=")
+
+        self.assertEqual(current["cards"]["cycle"], 0)
+        self.assertEqual(current["cards"]["title"], "Card summary")
+        self.assertEqual(current_visa["spent"], "18.50")
+        self.assertEqual(previous["cards"]["cycle"], -1)
+        self.assertEqual(previous["cards"]["title"], "Card summary - Last cycle")
+        self.assertEqual(previous_visa["period_start"], "2026-08-01")
+        self.assertEqual(previous_visa["period_end"], "2026-08-31")
+        self.assertEqual(previous_visa["spent"], "40.00")
+        self.assertEqual(words["cards"]["cycle"], 0)
+        self.assertEqual(words_visa["spent"], current_visa["spent"])
+        self.assertEqual(number_visa["spent"], current_visa["spent"])
+        self.assertEqual(blank_visa["spent"], current_visa["spent"])
+        andy = next(item for item in previous["person_totals"] if item["label"] == "Andy")
+        fx = next(item for item in previous["person_totals"] if item["label"] == "FX")
+        self.assertEqual(andy["spent"], "40.00")
+        self.assertEqual(fx["spent"], "0.00")
+        self.assertEqual(
+            sheets.calls,
+            ["get_expense_records", "get_card_usage_records", "get_payment_config"] * 5,
+        )
+
+    def test_cards_and_month_controls_do_not_add_a_sheet_read_of_their_own(self):
+        app, _sheets = app_for()
+        status, _, payload = app.handle("GET", "/dashboard.js", {}, b"", secure=False)
+        script = payload.decode()
+        self.assertEqual(status, 200)
+        cards = script.split("function renderCards()", 1)[1].split("function cycleChip", 1)[0]
+        self.assertIn("Current", cards)
+        self.assertIn("Previous", cards)
+        self.assertIn("person_totals", script)
+        self.assertIn("cards.title", cards)
+        path = script.split("function dashboardPath()", 1)[1].split("function ", 1)[0]
+        self.assertIn("cycle", path)
+        toggle = script.split("function toggleMonth", 1)[1].split("function ", 1)[0]
+        self.assertNotIn("loadDashboard", toggle)
+        self.assertNotIn("fetch(", toggle)
+        self.assertIn("renderMonthTransactions", script)
+        self.assertIn("amount-btn", script)
 
 
 if __name__ == "__main__":

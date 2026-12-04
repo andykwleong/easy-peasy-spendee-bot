@@ -12,6 +12,7 @@ const state = {
   view: "recent",
   scope: "both",
   cards: "mine",
+  cycle: 0,
   missingCategory: false,
   editingId: "",
   savedNote: "",
@@ -40,6 +41,7 @@ const state = {
   pickedMonth: "",
   pickedYear: "",
   openCardKey: "",
+  openMonthKey: "",
   expenseText: "",
   expenseReplies: [],
   expenseBusy: false,
@@ -175,11 +177,13 @@ async function loginWithWidget(user) {
   state.loggedOut = false;
   openOnSignedInPerson(result.label);
   state.cards = "mine";
+  state.cycle = 0;
   state.missingCategory = false;
   state.recentQuery = "";
   state.pickedMonth = "";
   state.pickedYear = "";
   state.openCardKey = "";
+  state.openMonthKey = "";
   state.editingId = "";
   state.pendingDelete = null;
   state.deleteError = "";
@@ -209,6 +213,8 @@ async function logout() {
   state.pickedMonth = "";
   state.pickedYear = "";
   state.openCardKey = "";
+  state.openMonthKey = "";
+  state.cycle = 0;
   state.view = "recent";
   state.expenseText = "";
   state.expenseReplies = [];
@@ -352,6 +358,7 @@ function renderTop() {
     if (state.view === id) button.setAttribute("aria-current", "page");
     button.addEventListener("click", () => {
       if (id !== "cards") state.openCardKey = "";
+      if (id !== "month") state.openMonthKey = "";
       state.view = id;
       render();
     });
@@ -813,6 +820,7 @@ async function confirmDelete() {
         confirm: true,
         scope: state.scope,
         cards: state.cards,
+        cycle: state.cycle,
         missing: state.missingCategory
       })
     });
@@ -1031,6 +1039,7 @@ async function saveEdit(row, field, value, owner) {
     value: value,
     scope: state.scope,
     cards: state.cards,
+    cycle: state.cycle,
     missing: state.missingCategory
   };
   if (owner) payload.owner = owner;
@@ -1069,10 +1078,11 @@ function renderCards() {
   const section = el("section");
   const cards = state.payload.cards;
   const head = el("div", "page-head");
-  head.append(el("h2", "", "Card summary"));
+  head.append(el("h2", "", cards.title || "Card summary"));
+  const filters = el("div", "filters");
+  filters.append(cycleChip(0, "Current"), cycleChip(-1, "Previous"));
   const people = personFilters();
   if (people.length > 1) {
-    const filters = el("div", "filters");
     people.forEach((person) => {
       const chip = el("button", "chip", person.label);
       chip.type = "button";
@@ -1085,9 +1095,11 @@ function renderCards() {
       });
       filters.append(chip);
     });
-    head.append(filters);
   }
+  head.append(filters);
   section.append(head);
+  const totals = renderPersonTotals();
+  if (totals) section.append(totals);
   if (cards.error) section.append(el("p", "banner", cards.error));
   section.append(el("p", "group-label", "Capped"));
   if (!cards.capped.length) section.append(el("p", "sub", "No capped cards."));
@@ -1096,6 +1108,31 @@ function renderCards() {
   if (!cards.uncapped.length) section.append(el("p", "sub", "No uncapped cards. A card with no limit still shows here when one exists."));
   else section.append(cardGrid(cards.uncapped));
   return section;
+}
+
+function cycleChip(offset, label) {
+  const chip = el("button", "chip", label);
+  chip.type = "button";
+  chip.setAttribute("aria-pressed", String(state.cycle === offset));
+  chip.addEventListener("click", () => {
+    if (state.cycle === offset) return;
+    state.cycle = offset;
+    state.openCardKey = "";
+    loadDashboard();
+  });
+  return chip;
+}
+
+function renderPersonTotals() {
+  const totals = state.payload && state.payload.person_totals;
+  if (!Array.isArray(totals) || !totals.length) return null;
+  const line = el("div", "person-totals");
+  totals.forEach((person) => {
+    const item = el("p", "person-total");
+    item.append(el("span", "", person.label), el("strong", "", money(person.spent)));
+    line.append(item);
+  });
+  return line;
 }
 
 function cardGrid(cards) {
@@ -1214,22 +1251,88 @@ function monthRows(months) {
   const rows = [];
   const incomeNames = uniqueNames(months, "income");
   const expenseNames = uniqueNames(months, "expenses");
-  incomeNames.forEach((name) => rows.push(amountRow(name, months, "income", "")));
+  incomeNames.forEach((name) => pushAmountRows(rows, name, months, "income"));
   rows.push(totalRow("Total income", months, "total_income", "total"));
-  expenseNames.forEach((name) => rows.push(amountRow(name, months, "expenses", "")));
+  expenseNames.forEach((name) => pushAmountRows(rows, name, months, "expenses"));
   rows.push(totalRow("Total expenses", months, "total_expenses", "total"));
   rows.push(totalRow("Net", months, "net", "net"));
   return rows;
+}
+
+function pushAmountRows(rows, name, months, key) {
+  rows.push(amountRow(name, months, key, ""));
+  const open = openMonthItem(name, key, months);
+  if (open) rows.push(monthDetailRow(open.item, open.month, months.length));
 }
 
 function amountRow(name, months, key, kind) {
   const row = el("tr", kind);
   row.append(el("td", "", name));
   months.forEach((month) => {
-    const found = month[key].find((item) => item.category === name);
-    row.append(el("td", "num", found ? money(found.amount) : ""));
+    const found = (month[key] || []).find((item) => item.category === name);
+    const cell = el("td", "num");
+    if (found) {
+      const open = state.openMonthKey === monthOpenKey(name, key, month);
+      const button = el("button", "amount-btn", money(found.amount));
+      button.type = "button";
+      button.setAttribute("aria-expanded", String(open));
+      button.setAttribute("aria-label", name + " in " + month.label);
+      button.addEventListener("click", () => toggleMonth(name, key, month));
+      cell.append(button);
+    }
+    row.append(cell);
   });
   return row;
+}
+
+function monthOpenKey(name, key, month) {
+  return key + "\n" + name + "\n" + (month.start || "");
+}
+
+function toggleMonth(name, key, month) {
+  const id = monthOpenKey(name, key, month);
+  state.openMonthKey = state.openMonthKey === id ? "" : id;
+  render();
+}
+
+function openMonthItem(name, key, months) {
+  for (let index = 0; index < months.length; index += 1) {
+    const month = months[index];
+    if (state.openMonthKey !== monthOpenKey(name, key, month)) continue;
+    const found = (month[key] || []).find((item) => item.category === name);
+    if (!found) return null;
+    return { item: found, month: month };
+  }
+  return null;
+}
+
+function monthDetailRow(item, month, monthCount) {
+  const row = el("tr", "month-detail");
+  const cell = el("td");
+  cell.colSpan = monthCount + 1;
+  cell.append(renderMonthTransactions(item, month));
+  row.append(cell);
+  return row;
+}
+
+function renderMonthTransactions(item, month) {
+  const list = el("div", "card-tx");
+  list.setAttribute("role", "region");
+  list.setAttribute("aria-label", item.category + " in " + month.label);
+  const rows = Array.isArray(item.transactions) ? item.transactions : [];
+  if (!rows.length) {
+    list.append(el("p", "sub", "No transactions in this total."));
+    return list;
+  }
+  rows.forEach((entry) => {
+    const line = el("div", "card-tx-row");
+    const shop = el("div", "card-tx-shop");
+    shop.append(el("div", "merchant", entry.shop || "No description"));
+    shop.append(el("div", "tx-date", prettyDate(entry.date)));
+    line.append(shop, el("div", "amount", money(entry.amount)));
+    list.append(line);
+  });
+  return list;
 }
 
 function totalRow(name, months, key, kind) {
@@ -1704,6 +1807,7 @@ function pause(ms) {
 
 function dashboardPath() {
   let path = "/api/dashboard?scope=" + encodeURIComponent(state.scope) + "&cards=" + encodeURIComponent(state.cards);
+  path += "&cycle=" + encodeURIComponent(state.cycle);
   if (state.missingCategory) path += "&missing=1";
   return path;
 }

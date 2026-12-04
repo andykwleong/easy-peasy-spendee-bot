@@ -113,7 +113,11 @@ def build_dashboard_payload(
     missing_category: bool = False,
     message_marks: dict[str, str] | None = None,
     eval_rows: list[list[str]] | None = None,
+    cycle_offset: int = 0,
 ) -> dict:
+    # Only this cycle or the previous one. A bad value stays on this cycle.
+    if cycle_offset != -1:
+        cycle_offset = 0
     labels = named_household_labels(household_labels)
     if not recent_scope_allowed(scope, labels):
         raise ValueError("scope must be both or a household label")
@@ -139,7 +143,15 @@ def build_dashboard_payload(
     recent = [item for item in _recent_items(records, card_usage, scope, marks) if _month_key(item["date"])]
     if missing_category:
         recent = [item for item in recent if expense_category_is_blank(item)]
-    cards = _cards_snapshot(card_owner, records, card_usage, payment_config, today, cards_error)
+    cards = _cards_snapshot(
+        card_owner,
+        records,
+        card_usage,
+        payment_config,
+        today,
+        cards_error,
+        cycle_offset,
+    )
     cards["showing"] = cards_scope
     cards["viewer_label"] = viewer_label
     cards["other_label"] = other_label
@@ -148,6 +160,7 @@ def build_dashboard_payload(
         "household_labels": list(labels),
         "scope": scope,
         "cards_scope": cards_scope,
+        "person_totals": _person_totals(labels, records, card_usage, payment_config, today, cycle_offset),
         "recent": recent,
         "transaction_months": shown_months,
         "transaction_current": current_month,
@@ -243,12 +256,12 @@ def _month_snapshot(records: list[ExpenseRecord], period: SummaryPeriod) -> dict
     summary = build_spending_summary(records, period)
     totals = {item.category: item.total for item in summary.categories if item.category in ALL_CATEGORIES}
     income = [
-        {"category": category, "amount": _money(totals[category])}
+        _category_amount(records, period, category, totals[category])
         for category in ALL_CATEGORIES
         if _is_income_category(category) and totals.get(category, Decimal("0")) != 0
     ]
     expenses = [
-        {"category": category, "amount": _money(totals[category])}
+        _category_amount(records, period, category, totals[category])
         for category in ALL_CATEGORIES
         if not _is_income_category(category) and totals.get(category, Decimal("0")) != 0
     ]
@@ -266,6 +279,71 @@ def _month_snapshot(records: list[ExpenseRecord], period: SummaryPeriod) -> dict
     }
 
 
+def _category_amount(
+    records: list[ExpenseRecord],
+    period: SummaryPeriod,
+    category: str,
+    total: Decimal,
+) -> dict:
+    """The same confirmed Raw Expenses rows that make up this cell, newest first."""
+    matched: list[ExpenseRecord] = []
+    for record in records:
+        if record.status.lower() != "confirmed" or record.category != category:
+            continue
+        try:
+            expense_date = date.fromisoformat(record.expense_date)
+        except ValueError:
+            continue
+        if expense_date < period.start or expense_date > period.end:
+            continue
+        matched.append(record)
+    matched.sort(key=lambda record: (record.expense_date, record.timestamp, record.entry_id), reverse=True)
+    return {
+        "category": category,
+        "amount": _money(total),
+        "transactions": [
+            {
+                "shop": record.description or record.raw_input,
+                "date": record.expense_date,
+                "amount": _money(record.amount),
+            }
+            for record in matched
+        ],
+    }
+
+
+def _cards_title(cycle_offset: int) -> str:
+    if cycle_offset == -1:
+        return "Card summary - Last cycle"
+    return "Card summary"
+
+
+def _person_totals(
+    labels: tuple[str, ...],
+    records: list[ExpenseRecord],
+    card_usage: list[CardUsageRecord],
+    payment_config: PaymentConfig | None,
+    today: date,
+    cycle_offset: int,
+) -> list[dict]:
+    """Spent total for each household person, from that person's credit cards only."""
+    totals: list[dict] = []
+    for person in person_filter_labels(labels):
+        spent = Decimal("0")
+        if payment_config is not None:
+            items = build_card_summary(
+                payment_config,
+                records,
+                person["scope"],
+                today,
+                card_usage,
+                cycle_offset=cycle_offset,
+            )
+            spent = sum((item.total_spend for item in items), Decimal("0"))
+        totals.append({"label": person["label"], "scope": person["scope"], "spent": _money(spent)})
+    return totals
+
+
 def _cards_snapshot(
     viewer_label: str,
     records: list[ExpenseRecord],
@@ -273,10 +351,27 @@ def _cards_snapshot(
     payment_config: PaymentConfig | None,
     today: date,
     cards_error: str | None,
+    cycle_offset: int = 0,
 ) -> dict:
+    # Read only. This does not send a limit note and does not write to the sheet.
+    title = _cards_title(cycle_offset)
     if payment_config is None:
-        return {"owner": viewer_label, "capped": [], "uncapped": [], "error": cards_error}
-    items = build_card_summary(payment_config, records, viewer_label, today, card_usage)
+        return {
+            "owner": viewer_label,
+            "capped": [],
+            "uncapped": [],
+            "error": cards_error,
+            "cycle": cycle_offset,
+            "title": title,
+        }
+    items = build_card_summary(
+        payment_config,
+        records,
+        viewer_label,
+        today,
+        card_usage,
+        cycle_offset=cycle_offset,
+    )
     capped = []
     uncapped = []
     for item in items:
@@ -295,7 +390,14 @@ def _cards_snapshot(
             capped.append(card)
         else:
             uncapped.append(card)
-    return {"owner": viewer_label, "capped": capped, "uncapped": uncapped, "error": None}
+    return {
+        "owner": viewer_label,
+        "capped": capped,
+        "uncapped": uncapped,
+        "error": None,
+        "cycle": cycle_offset,
+        "title": title,
+    }
 
 
 def _limit_usage(limit: CardLimit, spent: Decimal, percent: Decimal) -> dict:

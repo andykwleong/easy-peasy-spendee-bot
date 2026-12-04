@@ -12,6 +12,7 @@ Monthly summary shows household income, expenses, and net for the previous month
 ## How to get to it (user POV)
 
 - Sign in to the dashboard and choose `Month`.
+- Tap a category amount, such as `Food in September 2026`, to open the shop, date, and amount under that row. Tap it again to close it. Opening another amount closes the first.
 - There is no separate Telegram command for this table. The bot's monthly summary is written to the Google Sheet tab, which this local server does not use.
 
 ## Driving it with verify-dashboard

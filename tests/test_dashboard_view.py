@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 from datetime import date
 from decimal import Decimal
+from unittest.mock import patch
 
 from getrichbot import categories
 from getrichbot.cards import parse_payment_config
@@ -195,7 +196,19 @@ class DashboardViewTests(unittest.TestCase):
         september = mine["months"][1]
         self.assertEqual(september["label"], "September 2026")
         self.assertEqual(september["total_income"], "140.00")
-        self.assertEqual(september["income"], [{"category": "Income - Sample Pay", "amount": "140.00"}])
+        self.assertEqual(
+            september["income"],
+            [
+                {
+                    "category": "Income - Sample Pay",
+                    "amount": "140.00",
+                    "transactions": [
+                        {"shop": "Sample other pay", "date": "2026-09-20", "amount": "40.00"},
+                        {"shop": "Sample pay", "date": "2026-09-20", "amount": "100.00"},
+                    ],
+                }
+            ],
+        )
         self.assertNotIn("logged_by", september["income"][0])
         self.assertEqual(september["total_expenses"], "307.00")
         self.assertEqual(september["net"], "-167.00")
@@ -639,6 +652,226 @@ class DashboardViewTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             build_dashboard_payload(viewer_label="Alex", scope="mine", **shared)
+
+    def test_previous_cycle_and_person_totals_follow_each_cards_spend(self):
+        today = date(2026, 9, 20)
+        config = parse_payment_config(
+            [
+                ["Payment Method", "Owner", "Type", "Cycle Type", "Cycle Start Day", "Active"],
+                ["Sample Visa", "Alex", "Credit Card", "Calendar", "1", "TRUE"],
+                ["Sample Billing", "Alex", "Credit Card", "Billing", "17", "TRUE"],
+                ["Sample Cash", "Alex", "Cash", "Calendar", "1", "TRUE"],
+                ["Sample PayNow", "Alex", "PayNow", "Calendar", "1", "TRUE"],
+                ["Sample Bank", "Alex", "Bank", "Calendar", "1", "TRUE"],
+                ["Sample Mastercard", "Sam", "Credit Card", "Calendar", "1", "TRUE"],
+                ["Sample Spare", "Sam", "Credit Card", "Calendar", "1", "TRUE"],
+            ],
+            [
+                ["Payment Method", "Owner", "Category", "Limit Amount", "Active"],
+                ["Sample Visa", "Alex", "All", "100", "TRUE"],
+                ["Sample Billing", "Alex", "All", "200", "TRUE"],
+                ["Sample Mastercard", "Sam", "All", "200", "TRUE"],
+            ],
+        )
+        records = [
+            expense("calnow", "10.00", "Food", expense_date="2026-09-05", payment_method="Sample Visa", payment_owner="Alex"),
+            expense("calold", "30.00", "Food", expense_date="2026-08-10", payment_method="Sample Visa", payment_owner="Alex"),
+            expense("billnow", "7.25", "Food", expense_date="2026-09-18", payment_method="Sample Billing", payment_owner="Alex"),
+            expense("billold", "4.50", "Food", expense_date="2026-08-20", payment_method="Sample Billing", payment_owner="Alex"),
+            expense("billmid", "2.00", "Food", expense_date="2026-09-10", payment_method="Sample Billing", payment_owner="Alex"),
+            expense("cashnow", "50.00", "Food", expense_date="2026-09-05", payment_method="Sample Cash", payment_owner="Alex"),
+            expense("paynow", "9.00", "Food", expense_date="2026-09-05", payment_method="Sample PayNow", payment_owner="Alex"),
+            expense("bankold", "80.00", "Food", expense_date="2026-08-10", payment_method="Sample Bank", payment_owner="Alex"),
+            expense("blank", "1.00", "Food", expense_date="2026-09-05", logged_by="Alex", payment_method="Sample Visa", payment_owner=""),
+            expense("partner", "3.00", "Food", expense_date="2026-09-06", logged_by="Alex", payment_method="Sample Mastercard", payment_owner="Sam"),
+            expense("samnow", "5.00", "Food", expense_date="2026-09-06", logged_by="Sam", payment_method="Sample Mastercard", payment_owner="Sam"),
+            expense("samold", "8.00", "Food", expense_date="2026-08-12", logged_by="Sam", payment_method="Sample Mastercard", payment_owner="Sam"),
+            expense("sparenow", "1.50", "Food", expense_date="2026-09-08", logged_by="Sam", payment_method="Sample Spare", payment_owner="Sam"),
+            expense("spareold", "2.25", "Food", expense_date="2026-08-15", logged_by="Sam", payment_method="Sample Spare", payment_owner="Sam"),
+        ]
+        usage = [
+            card_usage("use-now", "6.00", "Sample Visa", usage_date="2026-09-04", payment_owner="Alex", description="Claimable cafe"),
+            card_usage("use-old", "1.75", "Sample Visa", usage_date="2026-08-11", payment_owner="Alex", description="Claimable shop"),
+        ]
+        shared = {
+            "records": records,
+            "card_usage": usage,
+            "payment_config": config,
+            "today": today,
+            "household_labels": ("Alex", "Sam"),
+        }
+
+        def shown(payload):
+            cards = payload["cards"]
+            return cards["capped"] + cards["uncapped"]
+
+        with patch("getrichbot.cards.card_use_warning", side_effect=AssertionError("reminder")):
+            current = build_dashboard_payload(viewer_label="Alex", scope="both", cards_scope="Alex", **shared)
+            previous = build_dashboard_payload(
+                viewer_label="Alex",
+                scope="both",
+                cards_scope="Alex",
+                cycle_offset=-1,
+                **shared,
+            )
+            bad = build_dashboard_payload(
+                viewer_label="Sam",
+                scope="Alex",
+                cards_scope="Sam",
+                cycle_offset=4,
+                **shared,
+            )
+            alone = build_dashboard_payload(
+                viewer_label="Alex",
+                scope="Alex",
+                records=records,
+                card_usage=usage,
+                payment_config=config,
+                today=today,
+                household_labels=("Alex",),
+                cycle_offset=-1,
+            )
+            no_cards = build_dashboard_payload(
+                viewer_label="Alex",
+                scope="both",
+                records=[],
+                card_usage=[],
+                payment_config=parse_payment_config(
+                    [
+                        ["Payment Method", "Owner", "Type", "Cycle Type", "Cycle Start Day", "Active"],
+                        ["Sample Cash", "Sam", "Cash", "Calendar", "1", "TRUE"],
+                        ["Sample Visa", "Alex", "Credit Card", "Calendar", "1", "TRUE"],
+                    ],
+                    [["Payment Method", "Owner", "Category", "Limit Amount", "Active"]],
+                ),
+                today=today,
+                household_labels=("Alex", "Sam"),
+            )
+
+        visa = next(card for card in shown(current) if card["name"] == "Sample Visa")
+        billing = next(card for card in shown(current) if card["name"] == "Sample Billing")
+        self.assertEqual(visa["period_start"], "2026-09-01")
+        self.assertEqual(visa["period_end"], "2026-09-30")
+        self.assertEqual(billing["period_start"], "2026-09-17")
+        self.assertEqual(billing["period_end"], "2026-10-16")
+        self.assertEqual(current["cards"]["title"], "Card summary")
+        self.assertEqual(current["cards"]["cycle"], 0)
+
+        previous_cards = shown(previous)
+        previous_visa = next(card for card in previous_cards if card["name"] == "Sample Visa")
+        previous_billing = next(card for card in previous_cards if card["name"] == "Sample Billing")
+        self.assertEqual(previous_visa["period_start"], "2026-08-01")
+        self.assertEqual(previous_visa["period_end"], "2026-08-31")
+        self.assertEqual(previous_billing["period_start"], "2026-08-17")
+        self.assertEqual(previous_billing["period_end"], "2026-09-16")
+        self.assertEqual(previous["cards"]["title"], "Card summary - Last cycle")
+        self.assertEqual(previous["cards"]["cycle"], -1)
+        self.assertNotIn("warning", previous["cards"])
+
+        def total_for(payload, label):
+            return next(item["spent"] for item in payload["person_totals"] if item["label"] == label)
+
+        def card_sum(payload):
+            return sum((Decimal(card["spent"]) for card in shown(payload)), Decimal("0"))
+
+        self.assertEqual(Decimal(total_for(current, "Andy")), card_sum(current))
+        self.assertEqual(Decimal(total_for(previous, "Andy")), card_sum(previous))
+        sam_current = build_dashboard_payload(viewer_label="Alex", scope="both", cards_scope="Sam", **shared)
+        sam_previous = build_dashboard_payload(
+            viewer_label="Alex",
+            scope="Sam",
+            cards_scope="Sam",
+            cycle_offset=-1,
+            **shared,
+        )
+        self.assertEqual(Decimal(total_for(sam_current, "FX")), card_sum(sam_current))
+        self.assertEqual(Decimal(total_for(sam_previous, "FX")), card_sum(sam_previous))
+        self.assertEqual(total_for(current, "Andy"), total_for(sam_current, "Andy"))
+        self.assertEqual(total_for(previous, "FX"), total_for(sam_previous, "FX"))
+        self.assertEqual(total_for(current, "Andy"), "24.25")
+        self.assertEqual(total_for(previous, "Andy"), "38.25")
+        self.assertEqual(total_for(sam_current, "FX"), "9.50")
+        self.assertEqual(total_for(sam_previous, "FX"), "10.25")
+        self.assertNotIn("Sample Cash", {card["name"] for card in shown(current)})
+        self.assertEqual(bad["cards"]["cycle"], 0)
+        self.assertEqual(bad["cards"]["title"], "Card summary")
+        self.assertEqual(total_for(bad, "FX"), total_for(sam_current, "FX"))
+        self.assertEqual([item["label"] for item in alone["person_totals"]], ["Andy"])
+        self.assertEqual(total_for(no_cards, "FX"), "0.00")
+        self.assertEqual(len(no_cards["person_totals"]), 2)
+
+    def test_month_category_rows_add_up_to_the_cell(self):
+        configure_category_config(
+            {
+                "variable_categories": ["Food", "Groceries", "Transport", "Shopping - Me", "Income - Sample Pay"],
+                "fixed_categories": ["Sample Bills"],
+                "category_keywords": {},
+                "priority_keywords": [],
+                "shopping_keywords": [],
+                "shopping_categories": {},
+                "category_aliases": {},
+                "source": "test",
+            }
+        )
+        try:
+            today = date(2026, 9, 15)
+            records = [
+                expense("shop01", "10.00", "Shopping - Me", expense_date="2026-08-02", description="Old stall", timestamp="09:00:00"),
+                expense("shop02", "3.50", "Shopping - Me", expense_date="2026-08-20", description="New stall", timestamp="18:00:00"),
+                expense("shop03", "1.25", "Shopping - Me", expense_date="2026-08-20", description="Later stall", timestamp="19:00:00"),
+                expense("shopnow", "6.00", "Shopping - Me", expense_date="2026-09-10", description="Mid stall", timestamp="11:00:00"),
+                expense("shoptoday", "2.00", "Shopping - Me", expense_date="2026-09-15", description="Today stall", timestamp="12:00:00"),
+                expense("shoptomorrow", "99.00", "Shopping - Me", expense_date="2026-09-16", description="Tomorrow stall"),
+                expense("pending", "40.00", "Shopping - Me", expense_date="2026-08-20", status="Pending", description="Not confirmed"),
+                expense("foodold", "7.00", "Food", expense_date="2026-08-20", description="August food"),
+            ]
+            usage = [
+                card_usage("cardold", "50.00", "Sample Visa", usage_date="2026-08-20", description="Card only shop"),
+            ]
+            shared = {
+                "records": records,
+                "card_usage": usage,
+                "payment_config": payment_config(),
+                "today": today,
+                "household_labels": ("Alex", "Sam"),
+            }
+            both = build_dashboard_payload(viewer_label="Alex", scope="both", **shared)
+            alex = build_dashboard_payload(viewer_label="Sam", scope="Alex", **shared)
+            sam = build_dashboard_payload(viewer_label="Alex", scope="Sam", missing_category=True, **shared)
+
+            def shopping(payload, index):
+                month = payload["months"][index]
+                return next(item for item in month["expenses"] if item["category"] == "Shopping - Me")
+
+            previous = shopping(both, 0)
+            current = shopping(both, 1)
+            self.assertEqual([row["shop"] for row in previous["transactions"]], ["Later stall", "New stall", "Old stall"])
+            self.assertEqual(sum(Decimal(row["amount"]) for row in previous["transactions"]), Decimal(previous["amount"]))
+            self.assertEqual(previous["amount"], "14.75")
+            self.assertEqual([row["shop"] for row in current["transactions"]], ["Today stall", "Mid stall"])
+            self.assertNotIn("Tomorrow stall", [row["shop"] for row in current["transactions"]])
+            self.assertEqual(current["amount"], "8.00")
+            self.assertEqual(sum(Decimal(row["amount"]) for row in current["transactions"]), Decimal(current["amount"]))
+            self.assertNotIn("Card only shop", [row["shop"] for row in previous["transactions"] + current["transactions"]])
+            self.assertEqual(shopping(alex, 0)["transactions"], previous["transactions"])
+            self.assertEqual(shopping(sam, 0)["transactions"], previous["transactions"])
+            self.assertEqual(shopping(alex, 1)["transactions"], current["transactions"])
+            self.assertEqual(shopping(sam, 1)["transactions"], current["transactions"])
+            self.assertEqual(both["months"][1]["end"], "2026-09-15")
+            self.assertEqual(both["months"][0]["end"], "2026-08-31")
+        finally:
+            configure_category_config(
+                {
+                    "variable_categories": ["Food", "Groceries", "Transport", "Income - Sample Pay"],
+                    "fixed_categories": ["Sample Bills"],
+                    "category_keywords": {},
+                    "priority_keywords": [],
+                    "shopping_keywords": [],
+                    "shopping_categories": {},
+                    "category_aliases": {},
+                    "source": "test",
+                }
+            )
 
 
 if __name__ == "__main__":

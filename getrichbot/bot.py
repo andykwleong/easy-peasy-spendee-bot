@@ -2339,25 +2339,7 @@ class FinanceBot:
             await update.message.reply_text(reply, reply_markup=self.shop_category_markup(reply))
 
     def log_email_row(self, row: ExpenseRow) -> WriteOutcome:
-        if row.transaction_type.lower() != "income":
-            duplicate = self._find_duplicate(row)
-            chat_id = getattr(self.settings, "telegram_chat_id", None)
-            if duplicate is not None and chat_id is not None:
-                pending = PendingDuplicate(
-                    row=row,
-                    existing_record=duplicate,
-                    chat_id=chat_id,
-                    requested_by_user_id=0,
-                    created_at=datetime.now(SINGAPORE_TZ),
-                )
-                user_ids = set(getattr(self.settings, "me_telegram_ids", ()) or ()) | set(
-                    getattr(self.settings, "wife_telegram_ids", ()) or ()
-                )
-                if not user_ids:
-                    user_ids.add(0)
-                for user_id in user_ids:
-                    self.pending_duplicates[(chat_id, user_id)] = pending
-                return WriteOutcome(logged=False, text=self._duplicate_prompt(row, duplicate))
+        # Mail is logged immediately. The Gmail message id still blocks the same mail.
         self._append_expense(row)
         self._remember_logged(row)
         self._schedule_card_use_warning(row)

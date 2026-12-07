@@ -988,11 +988,20 @@ function editChannel(row) {
   });
 }
 
+function titleHint(row) {
+  const method = String(row.payment_method || "").trim();
+  if (method.toLowerCase() === "paynow") return "PayNow transfer";
+  if (method) return method + " payment";
+  return "Title";
+}
+
 function editTitle(row) {
   const input = document.createElement("input");
   input.type = "text";
   input.maxLength = 80;
-  input.value = String(row.description || "").trim();
+  const currentTitle = String(row.description || "").trim();
+  input.value = currentTitle;
+  input.placeholder = currentTitle ? "Title" : titleHint(row);
   input.setAttribute("aria-label", "Title");
   const commit = () => {
     const cleaned = input.value.trim();

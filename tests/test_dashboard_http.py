@@ -1289,6 +1289,7 @@ class DashboardHttpTests(unittest.TestCase):
         script = script_payload.decode()
         self.assertEqual(script_status, 200)
         self.assertIn('aria-label", "Title"', script)
+        self.assertIn("input.placeholder = currentTitle ? \"Title\" : titleHint(row)", script)
         self.assertIn("node.textContent = text", script)
         self.assertNotIn("innerHTML", script)
         self.assertIn('maxLength = 80', script)

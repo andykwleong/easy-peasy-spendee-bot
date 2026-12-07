@@ -1059,7 +1059,8 @@ def _clean_shop(raw: str) -> str | None:
     shop = _UEN_RE.sub("", raw or "")
     shop = _ACCOUNT_TAIL_RE.sub("", shop)
     shop = " ".join(shop.strip(" -:").split())
-    shop = shop.rstrip(".")
+    if not shop.endswith("LTD."):
+        shop = shop.rstrip(".")
     return shop or None
 
 

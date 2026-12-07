@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import html
 import logging
 import re
 from dataclasses import dataclass
@@ -13,6 +14,13 @@ from googleapiclient.discovery import build
 from getrichbot.email_mail import addresses_in_text
 
 LOGGER = logging.getLogger(__name__)
+_HTML_HEAD_RE = re.compile(r"(?is)<head\b[^>]*>.*?</head>")
+_HTML_STYLE_RE = re.compile(r"(?is)<style\b[^>]*>.*?</style>")
+_HTML_SCRIPT_RE = re.compile(r"(?is)<script\b[^>]*>.*?</script>")
+_HTML_COMMENT_RE = re.compile(r"(?is)<!--.*?-->")
+_HTML_BREAK_RE = re.compile(r"(?i)<br\s*/?>|</(?:p|div|tr|li|table)\s*>")
+_HTML_CELL_RE = re.compile(r"(?i)</(?:td|th)\s*>")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 _HEADER_NAMES = {
     "from",
     "reply-to",
@@ -223,9 +231,29 @@ def _plain_text(payload: dict) -> str:
     if data:
         raw = _decode_body(str(data))
         if mime == "text/html":
-            return re.sub(r"<[^>]+>", " ", raw)
+            return html_to_text(raw)
         return raw
     return ""
+
+
+def html_to_text(raw: str) -> str:
+    """Turn one HTML bank mail into lines a label can start.
+
+    A DBS alert is HTML only. Replacing every tag with a space put To: in the
+    middle of a long line, so the name was missed. Style and the page head are
+    dropped first, so a To: inside CSS is not a recipient.
+    """
+    text = raw or ""
+    text = _HTML_HEAD_RE.sub(" ", text)
+    text = _HTML_STYLE_RE.sub(" ", text)
+    text = _HTML_SCRIPT_RE.sub(" ", text)
+    text = _HTML_COMMENT_RE.sub(" ", text)
+    text = _HTML_BREAK_RE.sub("\n", text)
+    text = _HTML_CELL_RE.sub("\t", text)
+    text = _HTML_TAG_RE.sub("", text)
+    text = html.unescape(text)
+    text = text.replace("\u200c", "").replace("\u00a0", " ")
+    return "\n".join(line.strip() for line in text.splitlines())
 
 
 def _header(headers: list[dict], name: str) -> str:

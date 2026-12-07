@@ -1,8 +1,10 @@
 """Immediate corrections for a saved row.
 
-Category, amount, card, and channel update the Google Sheet as soon as the
-change is finished. Delete is not handled here. Nothing in this module guesses
-a payment channel, and it does not offer a field the row cannot use.
+Category, amount, card, channel, and title update the Google Sheet as soon as
+the change is finished. Delete is not handled here. Nothing in this module
+guesses a payment channel, and it does not offer a field the row cannot use.
+A title change does not touch the amount, the date, the category, or the
+payment cells.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ _LOOSE_EDIT = re.compile(
 )
 _FINISHED_AMOUNT = re.compile(r"\d+(?:\.\d{1,2})?")
 _MONEY_TEXT = re.compile(r"\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?")
+TITLE_MAX_LENGTH = 80
 
 
 @dataclass(frozen=True)
@@ -52,6 +55,7 @@ class PlannedEdit:
     payment_method: str | None = None
     payment_owner: str | None = None
     payment_channel: str | None = None
+    description: str | None = None
     touch_payment: bool = False
 
     @property
@@ -96,6 +100,20 @@ def parse_immediate_edit(text: str) -> ParsedEdit | None:
     return ParsedEdit("category", value)
 
 
+def clean_title(raw: str) -> tuple[str, str]:
+    """Trim a title. Empty and over-long titles are refused, not shortened.
+
+    Only the ends are trimmed. Spaces inside the name stay, so a double space
+    that was typed is kept. The cap is 80 characters after that trim.
+    """
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return "", "Type a title. An empty title was not saved."
+    if len(cleaned) > TITLE_MAX_LENGTH:
+        return "", "A title can be 80 characters at most. Nothing was saved."
+    return cleaned, ""
+
+
 def parse_finished_amount(raw: str) -> Decimal | None:
     cleaned = raw.strip().replace("S$", "").replace("$", "").replace(",", "").strip()
     if not _FINISHED_AMOUNT.fullmatch(cleaned):
@@ -116,10 +134,10 @@ def expense_kind(transaction_type: str, input_type: str = "") -> str:
 
 def allowed_fields(kind: str) -> frozenset[str]:
     if kind == "card_only":
-        return frozenset({"amount", "card", "channel"})
+        return frozenset({"title", "amount", "card", "channel"})
     if kind in {"income", "fixed"}:
-        return frozenset({"category", "amount"})
-    return frozenset({"category", "amount", "card", "channel"})
+        return frozenset({"title", "category", "amount"})
+    return frozenset({"title", "category", "amount", "card", "channel"})
 
 
 def categories_for(kind: str) -> tuple[str, ...]:
@@ -354,10 +372,16 @@ def plan_edit(
     current_channel: str = "",
     payment_config: PaymentConfig | None = None,
 ) -> PlannedEdit:
-    if field not in {"category", "amount", "card", "channel"}:
+    if field not in {"title", "category", "amount", "card", "channel"}:
         return PlannedEdit("That change is not available.", error="invalid")
     if field not in allowed_fields(kind):
         return PlannedEdit(_rejected_field_message(kind, field), error="not_applicable")
+
+    if field == "title":
+        title, error = clean_title(value)
+        if error:
+            return PlannedEdit(error, error="invalid")
+        return PlannedEdit("Saved.", description=title)
 
     if field == "amount":
         amount = parse_finished_amount(value)
@@ -448,8 +472,11 @@ def format_saved_row(
     payment_owner: str = "",
     payment_channel: str = "",
     showed_payment: bool = False,
+    title: str | None = None,
 ) -> str:
     date_text = _human_date(expense_date)
+    if title is not None:
+        return f"Updated the title to {title} - {date_text} [{entry_id}]"
     if kind == "card_only":
         detail = payment_method or "card"
         extras = [part for part in (payment_owner, payment_channel) if part and part.casefold() != "all"]

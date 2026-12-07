@@ -56,6 +56,8 @@ def _edited_expense(record, planned):
         changes["amount"] = planned.amount
     if planned.category is not None:
         changes["category"] = planned.category
+    if planned.description is not None:
+        changes["description"] = planned.description
     if planned.transaction_type is not None:
         changes["transaction_type"] = planned.transaction_type
     if planned.touch_payment:
@@ -71,6 +73,8 @@ def _edited_card_usage(record, planned):
     changes = {}
     if planned.amount is not None:
         changes["amount"] = planned.amount
+    if planned.description is not None:
+        changes["description"] = planned.description
     if planned.touch_payment:
         changes["payment_method"] = planned.payment_method or ""
         changes["payment_owner"] = planned.payment_owner or ""
@@ -375,7 +379,7 @@ class DashboardApp:
         missing_category = _missing_category_flag(payload.get("missing"))
         if not isinstance(entry_id, str) or not entry_id.strip() or len(entry_id) > 40:
             return _json(400, {"ok": False, "error": "invalid"})
-        if source not in {"expense", "card_usage"} or field not in {"category", "amount", "card", "channel", "claim"}:
+        if source not in {"expense", "card_usage"} or field not in {"category", "amount", "card", "channel", "claim", "title"}:
             return _json(400, {"ok": False, "error": "invalid"})
         if field == "claim" and value not in {"claim", "expense"}:
             return _json(400, {"ok": False, "error": "invalid"})
@@ -491,12 +495,20 @@ class DashboardApp:
             )
             if not planned.ok:
                 return 400, {"ok": False, "error": planned.error, "message": planned.message}
+            title_only = (
+                planned.description is not None
+                and planned.amount is None
+                and planned.category is None
+                and planned.transaction_type is None
+                and not planned.touch_payment
+            )
             if source == "expense":
                 self.context.sheets.update_expense_record(
                     self.context.raw_sheet,
                     row_number,
                     amount=planned.amount,
                     category=planned.category,
+                    description=planned.description,
                     transaction_type=planned.transaction_type,
                     payment_method=planned.payment_method if planned.touch_payment else None,
                     payment_owner=planned.payment_owner if planned.touch_payment else None,
@@ -512,15 +524,17 @@ class DashboardApp:
                         records,
                     )
                     remember_category_choice(self.context.sheets, record.entry_id, planned.category)
-                try:
-                    self._refresh_monthly_summary(timeout_seconds=CATEGORY_SHEET_READ_TIMEOUT_SECONDS)
-                except Exception:
-                    LOGGER.exception("Monthly summary was not rewritten. The row is already saved.")
+                if not title_only:
+                    try:
+                        self._refresh_monthly_summary(timeout_seconds=CATEGORY_SHEET_READ_TIMEOUT_SECONDS)
+                    except Exception:
+                        LOGGER.exception("Monthly summary was not rewritten. The row is already saved.")
             else:
                 self.context.sheets.update_card_usage_record(
                     self.context.card_usage_sheet,
                     row_number,
                     amount=planned.amount,
+                    description=planned.description,
                     payment_method=planned.payment_method if planned.touch_payment else None,
                     payment_owner=planned.payment_owner if planned.touch_payment else None,
                     payment_channel=planned.payment_channel if planned.touch_payment else None,
@@ -536,6 +550,7 @@ class DashboardApp:
                 payment_owner=planned.payment_owner if planned.touch_payment else current_owner,
                 payment_channel=planned.payment_channel if planned.touch_payment else current_channel,
                 showed_payment=planned.touch_payment,
+                title=planned.description,
             )
             try:
                 dashboard = self._read_sheet_unlocked(label, scope, cards_scope, missing_category, cycle_offset)

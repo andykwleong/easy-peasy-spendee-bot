@@ -62,6 +62,8 @@ from getrichbot.shop_lookup import lookup_shop_text
 from getrichbot.ai import pick_existing_category
 from getrichbot.email_mail import REVERSAL_MISSING_TEXT
 from getrichbot.email_mail import decide_mail
+from getrichbot.email_mail import skip_marker
+from getrichbot.own_accounts import household_accounts
 from getrichbot.fx import RateUnavailable
 from getrichbot.fx import UnknownCurrency
 from getrichbot.fx import bare_sgd_amount
@@ -104,6 +106,7 @@ class EmailSettings:
     chat_id: int | str
     me_label: str
     wife_label: str
+    own_account_last4s: str = ""
 
     @property
     def active(self) -> bool:
@@ -134,6 +137,7 @@ class EmailSettings:
             chat_id=getattr(settings, "telegram_chat_id", None) or "email",
             me_label=settings.me_label,
             wife_label=settings.wife_label,
+            own_account_last4s=(getattr(settings, "own_account_last4s", None) or "").strip(),
         )
 
 
@@ -703,6 +707,9 @@ class EmailService:
         if not sender and addresses:
             sender = str(addresses[0])
         decision = self._decide(subject, body, addresses)
+        if decision.action == "skip":
+            self.state.set(_message_key(message_id), skip_marker(decision.reason))
+            return []
         if decision.action == "ignore":
             self.state.set(_message_key(message_id), "ignored")
             self._record_eval(
@@ -1083,6 +1090,7 @@ class EmailService:
             expense_records=getattr(self.context, "expense_records", None),
             stop_keyword=getattr(self.context, "stop_shop_keyword", None),
             fx_fetch=self.fx_fetch,
+            own_accounts=self._own_accounts(),
         )
 
     def _finish(self, message_id: str, diagnosis: Diagnosis, text: str, *, tell: bool) -> None:
@@ -1198,6 +1206,7 @@ class EmailService:
             remember_category=getattr(self.context, "remember_category", None),
             expense_records=getattr(self.context, "expense_records", None),
             stop_keyword=getattr(self.context, "stop_shop_keyword", None),
+            own_accounts=self._own_accounts(),
         )
 
     def _remember_fx(self, message_id: str, decision: EmailDecision) -> None:
@@ -1371,7 +1380,7 @@ class EmailService:
             if message_id in merged or self._done(message_id):
                 continue
             merged.append(message_id)
-            if self.state.get(_message_key(message_id)) not in _DONE:
+            if not _handled_marker(self.state.get(_message_key(message_id)) or ""):
                 self.state.set(_message_key(message_id), "backlog")
         self.state.set(BACKLOG_KEY, ",".join(merged))
 
@@ -1382,8 +1391,15 @@ class EmailService:
     def _paused(self) -> bool:
         return (self.state.get(PAUSED_KEY) or "").casefold() == "yes"
 
+    def _own_accounts(self):
+        return household_accounts(
+            self.config.own_account_last4s,
+            self.config.me_label,
+            self.config.wife_label,
+        )
+
     def _done(self, message_id: str) -> bool:
-        return (self.state.get(_message_key(message_id)) or "") in _DONE
+        return _handled_marker(self.state.get(_message_key(message_id)) or "")
 
     def _remember_channel(self, message_id: str, decision: EmailDecision) -> None:
         pending = [
@@ -1684,6 +1700,11 @@ def _tap_failure_text(exc: Exception, where: str) -> str:
     if _response_status(exc) == "429":
         return "The sheet limit stopped the tap before a mail was opened."
     return "The sheet connection failed before a mail was opened. I will try again."
+
+
+def _handled_marker(value: str) -> bool:
+    marker = value or ""
+    return marker in _DONE or marker.startswith("skipped:")
 
 
 def _message_key(message_id: str) -> str:

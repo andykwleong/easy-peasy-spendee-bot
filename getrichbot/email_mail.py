@@ -19,6 +19,7 @@ from getrichbot.fx import estimate_sentence
 from getrichbot.fx import read_money
 from getrichbot.models import PAYNOW_METHOD
 from getrichbot.models import ExpenseRow
+from getrichbot.own_accounts import HouseholdAccounts
 from getrichbot.parser import resolve_transaction_date
 from getrichbot.shop_category import category_for_purchase
 from getrichbot.shop_category import category_from_keywords
@@ -49,6 +50,9 @@ REASON_NOT_WRITTEN = "not_written"
 REASON_FX_UNAVAILABLE = "fx_unavailable"
 REASON_FX_UNKNOWN = "fx_unknown"
 REASON_FX_YEN = "fx_yen"
+REASON_UNSUCCESSFUL = "unsuccessful"
+REASON_GIRO = "giro"
+REASON_OWN_ACCOUNT = "own_account"
 DECIDE_MAIL_REASONS = (
     REASON_LOGGED,
     REASON_NO_AMOUNT,
@@ -81,6 +85,7 @@ _ACCOUNT_ENDING_RE = re.compile(
 _MASKED_GROUP_LAST4_RE = re.compile(r"(?:[*xX]{2,4}(?:[-\s]+[*xX]{2,4}){2,}[-\s]+)(\d{4})\b")
 _MASKED_LAST4_RE = re.compile(r"(?:[*xX]{2,}|•{2,})\s*(\d{4})(?!\d)")
 _PAREN_LAST4_RE = re.compile(r"\bcard\s*\(\s*-\s*(\d{4})\s*\)", re.IGNORECASE)
+_CARD_ENDING_IN_RE = re.compile(r"\bcard\s+ending\s+in\s+(\d{4,})\b", re.IGNORECASE)
 _SLASH_DATE = r"\d{1,2}/\d{1,2}/(?:\d{4}|\d{2})"
 _MONTH_DATE = r"\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}"
 _CLOCK = r"\d{1,2}:\d{2}(?:\s*[AP]M)?"
@@ -95,6 +100,10 @@ _SHOP_AFTER_MONTH_RE = re.compile(
 )
 _SHOP_AFTER_CARD_RE = re.compile(
     r"\bcard\s*\(\s*-\s*\d{4}\s*\)\s+at\s+(.+?)(?=\.|\n|$)",
+    re.IGNORECASE,
+)
+_SHOP_BEFORE_ON_RE = re.compile(
+    rf"\bat\s+(.+?)\s+on\s+({_MONTH_DATE}|{_SLASH_DATE})\b",
     re.IGNORECASE,
 )
 _CUT_OFF_PAREN_RE = re.compile(r"\s*\([^)]*$")
@@ -130,6 +139,25 @@ _INTEREST_PHRASE_RE = re.compile(
 )
 _SALARY_RE = re.compile(r"\bsalary\b", re.IGNORECASE)
 _REVERSAL_RE = re.compile(r"\breversal\b", re.IGNORECASE)
+_BOLD_RE = re.compile(r"\*([^*\n]+?)\*")
+_LEADING_DOT_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9.])((?:S\$|SGD))\s*\.(\d{1,2})(?!\d)"
+)
+_UNSUCCESSFUL_RE = re.compile(r"\bwas\s+unsuccessful\b", re.IGNORECASE)
+_GIRO_RE = re.compile(r"\binward\s+dr\s*-\s*giro\b", re.IGNORECASE)
+_TRANSFER_RE = re.compile(
+    r"fast\s+interbank\s+funds\s+transfer"
+    r"|we\s+refer\s+to\s+your\s+paynow\b"
+    r"|you(?:'|’)?ve\s+received\s+a\s+transfer"
+    r"|you\s+have\s+received\b.{0,160}?\bvia\s+paynow\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_RECEIVED_RE = re.compile(
+    r"you(?:'|’)?ve\s+received\s+a\s+transfer"
+    r"|you\s+have\s+received\b.{0,160}?\bvia\s+paynow\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_PARTY_LINE_RE = re.compile(r"(?im)^[ \t>*]*(from|to)\s*:\s*(.+?)\s*$")
 REVERSAL_MISSING_TEXT = (
     "I could not find the original charge to reverse. I have not logged a new row."
 )
@@ -177,12 +205,19 @@ def decide_mail(
     expense_records=None,
     stop_keyword=None,
     fx_fetch=None,
+    own_accounts: HouseholdAccounts | None = None,
 ) -> EmailDecision:
+    body = _prepare_mail_body(body)
     kind = classify_kind(subject, body)
     if kind == "statement":
         return EmailDecision(action="ignore", kind=kind, reason=REASON_STATEMENT)
+    skipped = _skip_decision(subject, body, own_accounts)
+    if skipped is not None:
+        return skipped
     if kind in {"refund", "paynow", "dividend", "interest"}:
         return _income_decision(kind, body, addresses, forwarders, categories, today)
+    if _is_received_transfer(subject, body):
+        return _income_decision("paynow", body, addresses, forwarders, categories, today)
     if _REVERSAL_RE.search(body or ""):
         return _reversal_decision(body, today, fx_fetch=fx_fetch)
     purchase = _purchase_decision(
@@ -380,7 +415,7 @@ def _purchase_decision(
     stop_keyword=None,
     fx_fetch=None,
 ) -> EmailDecision:
-    clause = _first_purchase_clause(body)
+    clause = _first_purchase_clause(body) or _shop_before_date(body)
     if clause is None:
         shop = _labeled_shop(body) or _shop_after_card(body) or ""
         expense_date = _mail_date(body, today)
@@ -675,6 +710,66 @@ class _PurchaseClause:
     sentence: str
 
 
+def skip_marker(reason: str) -> str:
+    """Bot State value for a mail that is not a purchase. No body and no digits."""
+    token = re.sub(r"[^a-z0-9_]+", "_", (reason or "").casefold()).strip("_")
+    return f"skipped:{token or 'other'}"
+
+
+def _prepare_mail_body(body: str) -> str:
+    """Make bank HTML easier to read without changing a real amount.
+
+    DBS sometimes wraps a label in stars, as in `*Amount: *S$1.80`. A leading
+    dot such as `SGD .95` is 95 cents. `95` on its own is left alone.
+    """
+    text = (body or "").replace("\u00a0", " ").replace("\u202f", " ")
+    text = _BOLD_RE.sub(r"\1", text)
+    return _LEADING_DOT_RE.sub(lambda match: f"{match.group(1)} 0.{match.group(2)}", text)
+
+
+def _skip_decision(
+    subject: str,
+    body: str,
+    own_accounts: HouseholdAccounts | None,
+) -> EmailDecision | None:
+    if _UNSUCCESSFUL_RE.search(body or ""):
+        return EmailDecision(action="skip", kind="skip", reason=REASON_UNSUCCESSFUL)
+    if _GIRO_RE.search(subject or "") or _GIRO_RE.search(body or ""):
+        return EmailDecision(action="skip", kind="skip", reason=REASON_GIRO)
+    if _own_transfer(subject, body, own_accounts):
+        return EmailDecision(action="skip", kind="skip", reason=REASON_OWN_ACCOUNT)
+    return None
+
+
+def _is_received_transfer(subject: str, body: str) -> bool:
+    return _RECEIVED_RE.search(f"{subject}\n{body}") is not None
+
+
+def _own_transfer(subject: str, body: str, own_accounts: HouseholdAccounts | None) -> bool:
+    if own_accounts is None or _TRANSFER_RE.search(f"{subject}\n{body}") is None:
+        return False
+    from_parties, to_parties = _parties(body)
+    if not from_parties or not to_parties:
+        return False
+    return any(own_accounts.owns(name, last4s) for name, last4s in from_parties) and any(
+        own_accounts.owns(name, last4s) for name, last4s in to_parties
+    )
+
+
+def _parties(body: str) -> tuple[list[tuple[str, tuple[str, ...]]], list[tuple[str, tuple[str, ...]]]]:
+    found = {"from": [], "to": []}
+    for match in _PARTY_LINE_RE.finditer(body or ""):
+        raw = " ".join(match.group(2).split())
+        if "@" in raw:
+            continue
+        last4s = tuple(dict.fromkeys(_ACCOUNT_ENDING_RE.findall(raw)))
+        name = _ACCOUNT_ENDING_RE.sub("", raw)
+        name = _UEN_RE.sub("", name)
+        name = " ".join(name.replace("*", " ").split()).strip(" -:")
+        found[match.group(1).casefold()].append((name, last4s))
+    return found["from"], found["to"]
+
+
 def _one_amount(body: str) -> Decimal | None:
     found: list[Decimal] = []
     for hit in read_money(body or "", bare_numbers=False):
@@ -862,11 +957,11 @@ def _overlaps_account_ending(start: int, end: int, spans: tuple[tuple[int, int],
 def _last4s(body: str) -> tuple[str, ...]:
     spans = _account_ending_spans(body)
     found: list[str] = []
-    for regex in (_MASKED_GROUP_LAST4_RE, _MASKED_LAST4_RE, _LAST4_RE, _PAREN_LAST4_RE):
+    for regex in (_MASKED_GROUP_LAST4_RE, _MASKED_LAST4_RE, _LAST4_RE, _PAREN_LAST4_RE, _CARD_ENDING_IN_RE):
         for match in regex.finditer(body or ""):
             if _overlaps_account_ending(match.start(), match.end(), spans):
                 continue
-            value = match.group(1)
+            value = match.group(1)[-4:]
             if value not in found:
                 found.append(value)
     return tuple(found)
@@ -930,6 +1025,21 @@ def _first_purchase_clause(body: str) -> _PurchaseClause | None:
         shop=shop,
         expense_date=_parse_date_text(found.group(1)),
         sentence=_sentence_around(text, found.start(), found.end()),
+    )
+
+
+def _shop_before_date(body: str) -> _PurchaseClause | None:
+    """Shop written before the date, as in `at SAMPLE SHOP on 6 Dec 2026`."""
+    match = _SHOP_BEFORE_ON_RE.search(body or "")
+    if match is None:
+        return None
+    shop = _clean_shop(match.group(1))
+    if not shop or re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?", shop, re.IGNORECASE):
+        return None
+    return _PurchaseClause(
+        shop=shop,
+        expense_date=_parse_date_text(match.group(2)),
+        sentence=_sentence_around(body, match.start(), match.end()),
     )
 
 

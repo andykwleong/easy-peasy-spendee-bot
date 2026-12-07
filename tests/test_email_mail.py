@@ -4,6 +4,7 @@ import base64
 import json
 import time
 import unittest
+from dataclasses import replace
 from datetime import date
 from datetime import datetime
 from decimal import Decimal
@@ -16,6 +17,10 @@ from getrichbot.dashboard_http import DashboardApp
 from getrichbot.dashboard_http import DashboardContext
 from getrichbot.categories import configure_category_config
 from getrichbot.email_mail import INCOME_MISC
+from getrichbot.email_mail import REASON_GIRO
+from getrichbot.email_mail import REASON_OWN_ACCOUNT
+from getrichbot.email_mail import REASON_UNSUCCESSFUL
+from getrichbot.email_mail import skip_marker
 from getrichbot.email_mail import REASON_FX_UNAVAILABLE
 from getrichbot.email_mail import REASON_LOGGED
 from getrichbot.email_mail import REASON_NO_CARD
@@ -41,7 +46,9 @@ from getrichbot.gmail_watch import EmailService
 from getrichbot.gmail_watch import EmailSettings
 from getrichbot.gmail_watch import WriteOutcome
 from getrichbot.gmail_watch import decode_pubsub_notification
+from getrichbot.models import PAYNOW_METHOD
 from getrichbot.models import ExpenseRecord
+from getrichbot.own_accounts import household_accounts
 from getrichbot.parser import categorize_description
 
 PURCHASE_SUBJECT = "UOB - Transaction Alert"
@@ -206,6 +213,7 @@ def decide(
     config,
     categories: tuple[str, ...] = ("Food", "Groceries", INCOME_MISC),
     fx_fetch=None,
+    own_accounts=None,
 ):
     return decide_mail(
         subject,
@@ -218,6 +226,7 @@ def decide(
         category_for=lambda shop, logged_by, body="": category_from_keywords(shop, logged_by, "Me", "My wife"),
         today=TODAY,
         fx_fetch=fx_fetch,
+        own_accounts=own_accounts,
     )
 
 
@@ -1804,6 +1813,231 @@ class ForeignEmailTests(unittest.TestCase):
         decision = decide(REFUND_SUBJECT, body, fx_cards())
         self.assertNotEqual(decision.action, "log")
         self.assertNotEqual(decision.amount, Decimal("18.50"))
+
+
+OWN = household_accounts("1111,2222", "Me", "My wife")
+
+
+def _uob(amount: str, last4: str = "1111") -> str:
+    return (
+        f"A transaction of {amount} was made with your UOB Card ending {last4} "
+        "on 20 May 2026 at SAMPLE SHOP."
+    )
+
+
+class BankIntakeTests(unittest.TestCase):
+    def test_a_leading_dot_amount_logs_as_cents(self):
+        config = config_with(last4="1111")
+        for amount in ("SGD .95", "S$.95", "SGD.95"):
+            decision = decide(PURCHASE_SUBJECT, _uob(amount), config)
+            self.assertEqual(decision.action, "log", amount)
+            self.assertEqual(decision.amount, Decimal("0.95"), amount)
+            self.assertEqual(decision.shop, "SAMPLE SHOP", amount)
+            self.assertEqual(decision.last4, "1111", amount)
+            self.assertEqual(decision.expense_date, date(2026, 5, 20), amount)
+            self.assertNotEqual(decision.amount, Decimal("95.00"), amount)
+
+    def test_a_plain_95_stays_95_dollars(self):
+        decision = decide(PURCHASE_SUBJECT, _uob("SGD 95"), config_with(last4="1111"))
+        self.assertEqual(decision.action, "log")
+        self.assertEqual(decision.amount, Decimal("95.00"))
+
+    def test_amex_card_ending_in_a_longer_number_uses_the_last_4(self):
+        rows = [
+            ["Payment Method", "Owner", "Type", "Cycle Type", "Cycle Start Day", "Active", "Last 4"],
+            ["Sample Card", "Me", "Credit Card", "Calendar", "1", "TRUE", "4634"],
+        ]
+        limits = [
+            ["Payment Method", "Owner", "Category", "Payment Channel", "Limit Amount", "Active"],
+            ["Sample Card", "Me", "All", "PayWave", "500", "TRUE"],
+        ]
+        config = parse_payment_config(rows, limits)
+        body = (
+            "A transaction of SGD36.45 has been made on your Card ending in 99994634 "
+            "at SAMPLE SHOP on 6 Dec 2026 8:15:46 PM."
+        )
+        decision = decide("Card Transaction Update", body, config)
+        self.assertEqual(decision.action, "log")
+        self.assertEqual(decision.amount, Decimal("36.45"))
+        self.assertEqual(decision.shop, "SAMPLE SHOP")
+        self.assertEqual(decision.last4, "4634")
+        self.assertEqual(decision.expense_date, date(2026, 12, 6))
+        self.assertEqual(decision.payment_method, "Sample Card")
+        self.assertEqual(decision.payment_owner, "Me")
+        self.assertNotEqual(decision.last4, "9999")
+
+    def test_nets_scan_and_pay_logs_the_account_purchase(self):
+        body = "\n".join(
+            (
+                "Your NETS Scan & Pay transaction on 25 Nov 11:54 SGT was successful.",
+                "*Date & Time: *25 Nov 11:54 SGT",
+                "*Amount: *S$1.80",
+                "*From: *DBS/POSB Account ending 1111",
+                "*To: *SAMPLE CAFE",
+                "June 2023",
+            )
+        )
+        decision = decide("digibank Alert - Successful NETS Scan & Pay", body, config_with(last4="1111"))
+        self.assertEqual(decision.action, "log")
+        self.assertEqual(decision.amount, Decimal("1.80"))
+        self.assertEqual(decision.shop, "SAMPLE CAFE")
+        self.assertEqual(decision.expense_date, date(2026, 11, 25))
+        self.assertEqual(decision.payment_method, PAYNOW_METHOD)
+        self.assertEqual(decision.last4, "")
+        self.assertNotEqual(decision.expense_date, date(2023, 11, 25))
+
+    def test_an_unsuccessful_nets_payment_is_skipped(self):
+        body = "\n".join(
+            (
+                "Your NETS Scan & Pay transaction on 25 Nov 11:54 SGT was unsuccessful.",
+                "*Amount: *S$1.80",
+                "*From: *DBS/POSB Account ending 1111",
+                "*To: *SAMPLE CAFE",
+            )
+        )
+        decision = decide("Card transaction", body, config_with(last4="1111"), own_accounts=OWN)
+        self.assertEqual(decision.action, "skip")
+        self.assertEqual(decision.reason, REASON_UNSUCCESSFUL)
+        self.assertEqual(skip_marker(decision.reason), "skipped:unsuccessful")
+
+    def test_a_giro_debit_is_skipped(self):
+        body = (
+            "A transaction of SGD 27.59 was debited from your a/c XXXXXX1111 "
+            "at 05:37PM 6-Nov-2026, SGT. Ref: Inward DR - GIRO, SAMPLE BILL."
+        )
+        decision = decide("UOB Transaction Alert", body, config_with(last4="1111"), own_accounts=OWN)
+        self.assertEqual(decision.action, "skip")
+        self.assertEqual(decision.reason, REASON_GIRO)
+
+    def test_a_transfer_between_own_accounts_is_skipped_both_ways(self):
+        def body(source: str, destination: str) -> str:
+            return "\n".join(
+                (
+                    "We refer to your FAST Interbank Funds Transfer transaction dated 05 Dec. "
+                    "We are pleased to confirm that the transaction was completed.",
+                    "Date & Time: 05 Dec 11:14 (SGT)",
+                    "Amount: SGD2000.00",
+                    f"From: Sample Joint Account A/C ending {source}",
+                    f"To: Sample Person A/C ending {destination}",
+                )
+            )
+
+        config = config_with(last4="1111")
+        for source, destination in (("1111", "2222"), ("2222", "1111")):
+            decision = decide("iBanking Alerts", body(source, destination), config, own_accounts=OWN)
+            self.assertEqual(decision.action, "skip", (source, destination))
+            self.assertEqual(decision.reason, REASON_OWN_ACCOUNT, (source, destination))
+
+    def test_a_transfer_is_not_skipped_when_the_account_list_is_blank(self):
+        body = "\n".join(
+            (
+                "We refer to your FAST Interbank Funds Transfer transaction dated 05 Dec.",
+                "Date & Time: 05 Dec 11:14 (SGT)",
+                "Amount: SGD20.00",
+                "From: Sample Joint Account A/C ending 1111",
+                "To: Sample Person A/C ending 2222",
+            )
+        )
+        blank = household_accounts("", "Me", "My wife")
+        decision = decide("iBanking Alerts", body, config_with(last4="1111"), own_accounts=blank)
+        self.assertEqual(decision.action, "log")
+        self.assertEqual(decision.payment_method, PAYNOW_METHOD)
+        self.assertEqual(decision.amount, Decimal("20.00"))
+
+    def test_paynow_to_someone_else_stays_an_expense(self):
+        body = "\n".join(
+            (
+                "We refer to your PAYNOW dated 05 Dec. We are pleased to confirm that the transaction was completed.",
+                "Date & Time: 05 Dec 10:34 (SGT)",
+                "Amount: SGD26.00",
+                "From: Sample Joint Account A/C ending 1111",
+                "To: SAMPLE PERSON (MOBILE ending 3333)",
+            )
+        )
+        decision = decide("iBanking Alerts", body, config_with(last4="1111"), own_accounts=OWN)
+        self.assertEqual(decision.action, "log")
+        self.assertEqual(decision.payment_method, PAYNOW_METHOD)
+        self.assertEqual(decision.shop, "SAMPLE PERSON")
+        self.assertEqual(decision.amount, Decimal("26.00"))
+        self.assertNotEqual(decision.category, INCOME_MISC)
+
+    def test_paynow_received_from_someone_else_stays_income(self):
+        body = "\n".join(
+            (
+                "You have received SGD 40.00 via PayNow on 04 Dec 2026 07:02 SGT.",
+                "From: SAMPLE COMPANY",
+                "To: Your DBS/ POSB account ending 1111",
+            )
+        )
+        decision = decide(
+            "digibank Alerts - You've received a transfer",
+            body,
+            config_with(last4="1111"),
+            own_accounts=OWN,
+        )
+        self.assertEqual(decision.action, "log")
+        self.assertEqual(decision.kind, "paynow")
+        self.assertEqual(decision.category, INCOME_MISC)
+        self.assertEqual(decision.amount, Decimal("40.00"))
+        self.assertEqual(decision.payment_method, "")
+        self.assertEqual(decision.expense_date, date(2026, 12, 4))
+
+    def test_paynow_received_from_the_other_person_is_skipped(self):
+        body = "\n".join(
+            (
+                "You have received SGD 40.00 via PayNow on 04 Dec 2026 07:02 SGT.",
+                "From: My wife",
+                "To: Your DBS/ POSB account ending 1111",
+            )
+        )
+        decision = decide(
+            "digibank Alerts - You've received a transfer",
+            body,
+            config_with(last4="1111"),
+            own_accounts=OWN,
+        )
+        self.assertEqual(decision.action, "skip")
+        self.assertEqual(decision.reason, REASON_OWN_ACCOUNT)
+
+    def test_a_note_that_is_not_a_purchase_is_not_logged(self):
+        decision = decide(
+            "Card Transaction Update",
+            "Thank you for being a customer. We have news for you.",
+            config_with(last4="4634"),
+        )
+        self.assertEqual(decision.action, "ignore")
+        self.assertNotEqual(decision.action, "log")
+
+    def test_a_skip_is_stored_without_the_mail_or_a_telegram_message(self):
+        service, mailbox, state, writer = service_for(config_with(last4="1111"))
+        service.config = replace(service.config, own_account_last4s="1111,2222")
+        saved = []
+        service.eval_log = saved.append
+        service.diagnosis_enabled = True
+
+        def ask(*_args):
+            raise AssertionError("model")
+
+        service.ask_model = ask
+        state.set(HISTORY_KEY, "100")
+        mailbox.added = ["giro-mail"]
+        mailbox.messages["giro-mail"] = (
+            "UOB Transaction Alert",
+            "A transaction of SGD 27.59 was debited from your a/c XXXXXX1111 "
+            "at 05:37PM 6-Nov-2026, SGT. Ref: Inward DR - GIRO, SAMPLE BILL.",
+            ("person-a@example.com",),
+        )
+        sent = []
+        service._notify = sent.append
+        service._notifier_bound = True
+        service.process_notification("200")
+        service.process_notification("200")
+        self.assertEqual(writer.rows, [])
+        self.assertEqual(sent, [])
+        self.assertEqual(saved, [])
+        self.assertEqual(state.values["gmail_message_id:giro-mail"], "skipped:giro")
+        self.assertNotIn("27.59", state.values["gmail_message_id:giro-mail"])
+        self.assertNotIn("1111", state.values["gmail_message_id:giro-mail"])
 
 
 if __name__ == "__main__":

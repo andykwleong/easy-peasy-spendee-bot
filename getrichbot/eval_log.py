@@ -28,6 +28,7 @@ from getrichbot.email_mail import REASON_FX_UNAVAILABLE
 from getrichbot.email_mail import REASON_FX_UNKNOWN
 from getrichbot.email_mail import REASON_FX_YEN
 from getrichbot.email_mail import REASON_STATEMENT
+from getrichbot.email_mail import REASON_UNKNOWN
 from getrichbot.group_post import MESSAGE_FAIL
 from getrichbot.group_post import MESSAGE_SENT
 from getrichbot.group_post import message_status_for
@@ -71,6 +72,7 @@ PLAIN_REASONS = {
     REASON_FX_UNAVAILABLE: "Exchange rate unavailable",
     REASON_FX_UNKNOWN: "Unknown currency",
     REASON_FX_YEN: "Need JPY or CNY",
+    REASON_UNKNOWN: "Not a known purchase shape. Approve it on Eval if you want it logged.",
 }
 
 

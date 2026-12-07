@@ -843,8 +843,9 @@ class LeadingDotDiagnosisTests(unittest.TestCase):
 
     def test_a_skipped_giro_does_not_call_the_model(self):
         mail = (
-            "A transaction of SGD 27.59 was debited from your a/c XXXXXX1111 "
-            "at 05:37PM 6-Nov-2026, SGT. Ref: Inward DR - GIRO, SAMPLE BILL."
+            "Your GIRO deduction is successful.\n"
+            "Paying to: SAMPLE BROKER\n"
+            "Payment amount: SGD 50.00"
         )
         outcome, calls = _diagnose(mail, _read(amount="27.59"), reason=REASON_NO_AMOUNT)
         self.assertEqual(calls, [])
@@ -866,7 +867,7 @@ class OwnAccountDiagnosisTests(unittest.TestCase):
             mail,
             _read(amount="20.00"),
             reason=REASON_NO_AMOUNT,
-            own_accounts=household_accounts("1111,2222", "Me", "My wife"),
+            own_accounts=household_accounts("1111,2222", "PERSON A NAME, PERSON B NAME"),
         )
         self.assertEqual(calls, [])
         self.assertIsNone(outcome.diagnosis)

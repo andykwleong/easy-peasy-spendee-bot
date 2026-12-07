@@ -53,6 +53,8 @@ class Settings:
     wife_forwarder_email: str | None
     exa_api_key: str | None
     own_account_last4s: str = ""
+    own_account_names: str = ""
+    own_mobile_last4s: str = ""
 
     @classmethod
     def load(cls) -> "Settings":
@@ -100,6 +102,8 @@ class Settings:
             wife_forwarder_email=_optional_text("WIFE_FORWARDER_EMAIL"),
             exa_api_key=_optional_text("EXA_API_KEY"),
             own_account_last4s=os.getenv("OWN_ACCOUNT_LAST4S", "").strip(),
+            own_account_names=os.getenv("OWN_ACCOUNT_NAMES", "").strip(),
+            own_mobile_last4s=os.getenv("OWN_MOBILE_LAST4S", "").strip(),
         )
 
     def label_for_user(self, telegram_user_id: int) -> str | None:

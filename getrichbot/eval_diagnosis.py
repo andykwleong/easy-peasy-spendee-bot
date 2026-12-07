@@ -17,6 +17,7 @@ from getrichbot.email_mail import REASON_NO_AMOUNT
 from getrichbot.email_mail import REASON_NO_CARD
 from getrichbot.email_mail import REASON_NO_CARD_MATCH
 from getrichbot.email_mail import REASON_NO_DATE
+from getrichbot.email_mail import REASON_UNKNOWN
 from getrichbot.email_mail import EmailDecision
 from getrichbot.email_mail import _EMAIL_RE
 from getrichbot.email_mail import _is_bank_account_payment
@@ -68,6 +69,7 @@ DIAGNOSE_REASONS = frozenset(
         REASON_FX_UNAVAILABLE,
         REASON_FX_UNKNOWN,
         REASON_FX_YEN,
+        REASON_UNKNOWN,
     }
 )
 _LOCAL_CURRENCY = {"", "SGD", "S$"}
@@ -362,6 +364,11 @@ def diagnose_unlogged(
         return DiagnosisOutcome(None, OPENAI_UNAVAILABLE)
     if decision.action == "skip":
         return DiagnosisOutcome(None, "This mail is not a purchase, so I will not log it.")
+    if decision.action == "review":
+        return DiagnosisOutcome(
+            _from_rules(decision, reason_code or REASON_UNKNOWN, masked, methods, categories, fx_fetch),
+            "",
+        )
     reason_code = reason_code or decision.reason
     if decision.action == "log":
         return DiagnosisOutcome(

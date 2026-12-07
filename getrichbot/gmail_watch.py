@@ -62,8 +62,10 @@ from getrichbot.shop_lookup import lookup_shop_text
 from getrichbot.ai import pick_existing_category
 from getrichbot.email_mail import REVERSAL_MISSING_TEXT
 from getrichbot.email_mail import decide_mail
+from getrichbot.email_mail import REASON_UNKNOWN
 from getrichbot.email_mail import skip_marker
 from getrichbot.own_accounts import household_accounts
+from getrichbot.own_accounts import warn_if_own_accounts_blank
 from getrichbot.fx import RateUnavailable
 from getrichbot.fx import UnknownCurrency
 from getrichbot.fx import bare_sgd_amount
@@ -107,6 +109,8 @@ class EmailSettings:
     me_label: str
     wife_label: str
     own_account_last4s: str = ""
+    own_account_names: str = ""
+    own_mobile_last4s: str = ""
 
     @property
     def active(self) -> bool:
@@ -138,6 +142,8 @@ class EmailSettings:
             me_label=settings.me_label,
             wife_label=settings.wife_label,
             own_account_last4s=(getattr(settings, "own_account_last4s", None) or "").strip(),
+            own_account_names=(getattr(settings, "own_account_names", None) or "").strip(),
+            own_mobile_last4s=(getattr(settings, "own_mobile_last4s", None) or "").strip(),
         )
 
 
@@ -349,6 +355,7 @@ class EmailService:
 
     def start_tap(self, *, pause: Callable[[float], None] | None = None, retry_seconds: float = 15) -> None:
         """Ask Gmail to tap this process. A slow category sheet does not delay this."""
+        warn_if_own_accounts_blank(self.config.own_account_last4s, self.config.own_account_names)
         if pause is None:
             pause = time.sleep
         if retry_seconds <= 0:
@@ -396,6 +403,7 @@ class EmailService:
             return self._start()
 
     def _start(self) -> list[str]:
+        warn_if_own_accounts_blank(self.config.own_account_last4s, self.config.own_account_names)
         if not self.config.active:
             LOGGER.info("Email logging is off. Gmail watch was not started.")
             return []
@@ -709,6 +717,18 @@ class EmailService:
         decision = self._decide(subject, body, addresses)
         if decision.action == "skip":
             self.state.set(_message_key(message_id), skip_marker(decision.reason))
+            return []
+        if decision.action == "review":
+            self.state.set(_message_key(message_id), "review")
+            self._record_eval(
+                message_id,
+                sender,
+                subject,
+                result="fail",
+                reason=REASON_UNKNOWN,
+                body=body,
+                addresses=addresses,
+            )
             return []
         if decision.action == "ignore":
             self.state.set(_message_key(message_id), "ignored")
@@ -1394,8 +1414,8 @@ class EmailService:
     def _own_accounts(self):
         return household_accounts(
             self.config.own_account_last4s,
-            self.config.me_label,
-            self.config.wife_label,
+            self.config.own_account_names,
+            self.config.own_mobile_last4s,
         )
 
     def _done(self, message_id: str) -> bool:
@@ -1704,7 +1724,7 @@ def _tap_failure_text(exc: Exception, where: str) -> str:
 
 def _handled_marker(value: str) -> bool:
     marker = value or ""
-    return marker in _DONE or marker.startswith("skipped:")
+    return marker in _DONE or marker == "review" or marker.startswith("skipped:")
 
 
 def _message_key(message_id: str) -> str:

@@ -20,6 +20,7 @@ from getrichbot.fx import read_money
 from getrichbot.models import PAYNOW_METHOD
 from getrichbot.models import is_paynow_method
 from getrichbot.models import ExpenseRow
+from getrichbot.own_accounts import HouseholdAccounts
 from getrichbot.parser import resolve_transaction_date
 from getrichbot.shop_category import category_for_purchase
 from getrichbot.shop_category import category_from_keywords
@@ -50,6 +51,14 @@ REASON_NOT_WRITTEN = "not_written"
 REASON_FX_UNAVAILABLE = "fx_unavailable"
 REASON_FX_UNKNOWN = "fx_unknown"
 REASON_FX_YEN = "fx_yen"
+REASON_UNSUCCESSFUL = "unsuccessful"
+REASON_GIRO = "giro"
+REASON_OWN_ACCOUNT = "own_account"
+REASON_BILL_PAYMENT = "bill_payment"
+REASON_BILL_DUE = "bill_due"
+REASON_MARKETING = "marketing"
+REASON_NOT_PURCHASE = "not_purchase"
+REASON_UNKNOWN = "unknown_format"
 DECIDE_MAIL_REASONS = (
     REASON_LOGGED,
     REASON_NO_AMOUNT,
@@ -79,9 +88,34 @@ _ACCOUNT_ENDING_RE = re.compile(
     r"(?<![A-Za-z])(?:a/c|account)\s+ending\s*[:\-]?\s*(\d{4})\b",
     re.IGNORECASE,
 )
+# `a/c XXXXXX3333` is the account, not a card whose last 4 is 3333.
+_ACCOUNT_MASKED_RE = re.compile(
+    r"(?<![A-Za-z])(?:a/c|account)\s+(?:ending\s*[:\-]?\s*)?[*xX•]{2,}\s*(\d{4})\b",
+    re.IGNORECASE,
+)
 _MASKED_GROUP_LAST4_RE = re.compile(r"(?:[*xX]{2,4}(?:[-\s]+[*xX]{2,4}){2,}[-\s]+)(\d{4})\b")
 _MASKED_LAST4_RE = re.compile(r"(?:[*xX]{2,}|•{2,})\s*(\d{4})(?!\d)")
 _PAREN_LAST4_RE = re.compile(r"\bcard\s*\(\s*-\s*(\d{4})\s*\)", re.IGNORECASE)
+_CARD_ENDING_IN_RE = re.compile(r"\bcard\s+ending\s+in\s+#*(\d{4,})\b", re.IGNORECASE)
+_CARD_ENDING_COLON_RE = re.compile(r"\bcard\s+ending\s*:\s*#*(\d{4,})\b", re.IGNORECASE)
+_NETS_QR_SHOP_RE = re.compile(r"\bto\s+(.+?)\s+on your a/c ending\b", re.IGNORECASE)
+_UOB_FUNDS_RE = re.compile(
+    r"you made/scheduled a funds transfer\(s\) of\b.+?\ba/c ending\s+(\d{4})\b.+?\ba/c ending\s+(\d{4})\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_MOBILE_ENDING_RE = re.compile(r"(?i)\(\s*mobile\s+ending\s+(\d{4})\s*\)")
+_BANK_HOSTS = (
+    "dbs.com",
+    "uobgroup.com",
+    "americanexpress.com",
+    "citibank.com",
+    "citibank.com.sg",
+    "ocbc.com",
+    "hsbc.com",
+    "hsbc.com.sg",
+    "hsbc.com.hk",
+)
+_MARKETING_HOSTS = ("marketing.citibank.com.sg", "services.citibank.com.sg")
 _SLASH_DATE = r"\d{1,2}/\d{1,2}/(?:\d{4}|\d{2})"
 _MONTH_DATE = r"\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}"
 _CLOCK = r"\d{1,2}:\d{2}(?:\s*[AP]M)?"
@@ -96,6 +130,10 @@ _SHOP_AFTER_MONTH_RE = re.compile(
 )
 _SHOP_AFTER_CARD_RE = re.compile(
     r"\bcard\s*\(\s*-\s*\d{4}\s*\)\s+at\s+(.+?)(?=\.|\n|$)",
+    re.IGNORECASE,
+)
+_SHOP_BEFORE_ON_RE = re.compile(
+    rf"\bat\s+(.+?)\s+on\s+({_MONTH_DATE}|{_SLASH_DATE})\b",
     re.IGNORECASE,
 )
 _CUT_OFF_PAREN_RE = re.compile(r"\s*\([^)]*$")
@@ -147,6 +185,48 @@ _INTEREST_PHRASE_RE = re.compile(
 )
 _SALARY_RE = re.compile(r"\bsalary\b", re.IGNORECASE)
 _REVERSAL_RE = re.compile(r"\breversal\b", re.IGNORECASE)
+_BOLD_RE = re.compile(r"\*([^*\n]+?)\*")
+_LEADING_DOT_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9.])((?:S\$|SGD))\s*\.(\d{1,2})(?!\d)"
+)
+_WAS_UNSUCCESSFUL_RE = re.compile(r"\bwas\s+unsuccessful\b", re.IGNORECASE)
+_SUBJECT_UNSUCCESSFUL_RE = re.compile(r"\bunsuccessful\b", re.IGNORECASE)
+_GIRO_DEDUCTION_RE = re.compile(
+    r"your giro deduction is successful|successful giro deduction",
+    re.IGNORECASE,
+)
+_BILL_PAYMENT_RE = re.compile(
+    r"thank you for your payment of"
+    r"|we have received the following credit payment"
+    r"|payment for your other bank'?s credit card"
+    r"|other bank'?s card ending"
+    r"|successful payment to another bank",
+    re.IGNORECASE,
+)
+_BILL_DUE_RE = re.compile(r"payment due alert|due to be deducted by giro", re.IGNORECASE)
+_CITI_DUE_RE = re.compile(r"credit card\s*/\s*ready credit payment due\b", re.IGNORECASE)
+_CITI_PAYMENT_RE = re.compile(r"credit card\s*/\s*ready credit payment received", re.IGNORECASE)
+_NOT_PURCHASE_RE = re.compile(r"payment controls alerts|monthly spend limit", re.IGNORECASE)
+_AMEX_STATEMENT_RE = re.compile(r"your latest online statement is now ready to view", re.IGNORECASE)
+_AMEX_MARKETING_RE = re.compile(r"servicing mail from american express", re.IGNORECASE)
+_PURCHASE_CUE_RE = re.compile(
+    r"\ba transaction of\b|\bwas charged\b|\bwas debited\b|\bcard transaction\b|"
+    r"\bnets scan\b|\bnets qr\b|\bhas been approved\b|\bhas been made\b",
+    re.IGNORECASE,
+)
+_TRANSFER_RE = re.compile(
+    r"fast\s+interbank\s+funds\s+transfer"
+    r"|we\s+refer\s+to\s+your\s+paynow\b"
+    r"|you(?:'|’)?ve\s+received\s+a\s+transfer"
+    r"|you\s+have\s+received\b.{0,160}?\bvia\s+paynow\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_RECEIVED_RE = re.compile(
+    r"you(?:'|’)?ve\s+received\s+a\s+transfer"
+    r"|you\s+have\s+received\b.{0,160}?\bvia\s+paynow\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_PARTY_LINE_RE = re.compile(r"(?im)^[ \t>*]*(from|to)\s*:\s*(.+?)\s*$")
 REVERSAL_MISSING_TEXT = (
     "I could not find the original charge to reverse. I have not logged a new row."
 )
@@ -194,12 +274,19 @@ def decide_mail(
     expense_records=None,
     stop_keyword=None,
     fx_fetch=None,
+    own_accounts: HouseholdAccounts | None = None,
 ) -> EmailDecision:
+    body = _prepare_mail_body(body)
     kind = classify_kind(subject, body)
     if kind == "statement":
         return EmailDecision(action="ignore", kind=kind, reason=REASON_STATEMENT)
+    skipped = _skip_decision(subject, body, own_accounts, addresses)
+    if skipped is not None:
+        return skipped
     if kind in {"refund", "paynow", "dividend", "interest"}:
         return _income_decision(kind, body, addresses, forwarders, categories, today)
+    if _is_received_transfer(subject, body):
+        return _income_decision("paynow", body, addresses, forwarders, categories, today)
     if _REVERSAL_RE.search(body or ""):
         return _reversal_decision(body, today, fx_fetch=fx_fetch)
     purchase = _purchase_decision(
@@ -399,9 +486,15 @@ def _purchase_decision(
     stop_keyword=None,
     fx_fetch=None,
 ) -> EmailDecision:
-    clause = _first_purchase_clause(body)
+    clause = _first_purchase_clause(body) or _shop_before_date(body)
     if clause is None:
-        shop = _labeled_shop(body) or _shop_after_card(body) or _sentence_transfer_shop(body) or ""
+        shop = (
+            _labeled_shop(body)
+            or _shop_after_card(body)
+            or _sentence_transfer_shop(body)
+            or _nets_qr_shop(body)
+            or ""
+        )
         expense_date = _mail_date(body, today)
         sentence = None
     else:
@@ -480,8 +573,13 @@ def _purchase_decision(
         stop_keyword,
     )
     category = chosen_category.category
+    action = "log"
+    reason = REASON_LOGGED
+    if _from_bank(addresses) and not _known_purchase_template(body):
+        action = "review"
+        reason = REASON_UNKNOWN
     return EmailDecision(
-        action="log",
+        action=action,
         kind="purchase",
         amount=amount,
         shop=shop,
@@ -494,7 +592,7 @@ def _purchase_decision(
         payment_channel=channel,
         description=_purchase_description(body, shop, card.name),
         shop_choices=chosen_category.choices,
-        reason=REASON_LOGGED,
+        reason=reason,
         category_source=chosen_category.source or "none",
         fx_note=note,
         original_amount=hit.amount if hit is not None else None,
@@ -503,7 +601,12 @@ def _purchase_decision(
 
 
 def _is_bank_account_payment(body: str) -> bool:
-    return bool(_ACCOUNT_ENDING_RE.search(body or "")) and not _last4s(body)
+    return _has_account_marker(body) and not _last4s(body)
+
+
+def _has_account_marker(body: str) -> bool:
+    text = body or ""
+    return _ACCOUNT_ENDING_RE.search(text) is not None or _ACCOUNT_MASKED_RE.search(text) is not None
 
 
 def _bank_account_decision(
@@ -552,6 +655,11 @@ def _bank_account_decision(
     if blocked is not None:
         return blocked
     amount, note = _priced_amount(hit, expense_date, fx_fetch, with_fee=False)
+    action = "log"
+    reason = REASON_LOGGED
+    if _from_bank(addresses) and not _known_account_payment(body):
+        action = "review"
+        reason = REASON_UNKNOWN
     chosen_category = purchase_category(
         body,
         shop,
@@ -563,7 +671,7 @@ def _bank_account_decision(
         stop_keyword,
     )
     return EmailDecision(
-        action="log",
+        action=action,
         kind="purchase",
         amount=amount,
         shop=shop,
@@ -573,7 +681,7 @@ def _bank_account_decision(
         payment_method=PAYNOW_METHOD,
         description=_purchase_description(body, shop, PAYNOW_METHOD),
         shop_choices=chosen_category.choices,
-        reason=REASON_LOGGED,
+        reason=reason,
         category_source=chosen_category.source or "none",
         fx_note=note,
         original_amount=hit.amount if hit is not None else None,
@@ -692,6 +800,146 @@ class _PurchaseClause:
     shop: str
     expense_date: date | None
     sentence: str
+
+
+def skip_marker(reason: str) -> str:
+    """Bot State value for a mail that is not a purchase. No body and no digits."""
+    token = re.sub(r"[^a-z0-9_]+", "_", (reason or "").casefold()).strip("_")
+    return f"skipped:{token or 'other'}"
+
+
+def _prepare_mail_body(body: str) -> str:
+    """Make bank HTML easier to read without changing a real amount.
+
+    DBS sometimes wraps a label in stars, as in `*Amount: *S$1.80`. A leading
+    dot such as `SGD .95` is 95 cents. `95` on its own is left alone.
+    """
+    text = (body or "").replace("\u00a0", " ").replace("\u202f", " ")
+    text = _BOLD_RE.sub(r"\1", text)
+    return _LEADING_DOT_RE.sub(lambda match: f"{match.group(1)} 0.{match.group(2)}", text)
+
+
+def _flat_subject(subject: str) -> str:
+    return _normalize_subject(subject).replace("–", "-").replace("—", "-")
+
+
+def _skip(reason: str) -> EmailDecision:
+    return EmailDecision(action="skip", kind="skip", reason=reason)
+
+
+def _skip_decision(
+    subject: str,
+    body: str,
+    own_accounts: HouseholdAccounts | None,
+    addresses: tuple[str, ...],
+) -> EmailDecision | None:
+    flat = _flat_subject(subject)
+    text = f"{flat}\n{body or ''}"
+    if _WAS_UNSUCCESSFUL_RE.search(body or "") or _SUBJECT_UNSUCCESSFUL_RE.search(flat):
+        return _skip(REASON_UNSUCCESSFUL)
+    if flat.startswith("<adv>") or _host_is(addresses, _MARKETING_HOSTS) or _AMEX_MARKETING_RE.search(flat):
+        return _skip(REASON_MARKETING)
+    if _AMEX_STATEMENT_RE.search(flat):
+        return _skip(REASON_STATEMENT)
+    if _CITI_PAYMENT_RE.search(flat) or _BILL_PAYMENT_RE.search(text):
+        return _skip(REASON_BILL_PAYMENT)
+    if _BILL_DUE_RE.search(text) or _CITI_DUE_RE.search(flat):
+        return _skip(REASON_BILL_DUE)
+    if _NOT_PURCHASE_RE.search(text):
+        return _skip(REASON_NOT_PURCHASE)
+    if _GIRO_DEDUCTION_RE.search(text):
+        return _skip(REASON_GIRO)
+    if _own_transfer(subject, body, own_accounts):
+        return _skip(REASON_OWN_ACCOUNT)
+    return None
+
+
+def _is_received_transfer(subject: str, body: str) -> bool:
+    return _RECEIVED_RE.search(f"{subject}\n{body}") is not None
+
+
+def _own_transfer(subject: str, body: str, own_accounts: HouseholdAccounts | None) -> bool:
+    if own_accounts is None:
+        return False
+    funds = _UOB_FUNDS_RE.search(body or "")
+    if funds is not None and all(item in own_accounts.last4s for item in funds.groups()):
+        return True
+    if _TRANSFER_RE.search(f"{subject}\n{body}") is None:
+        return False
+    from_parties, to_parties = _parties(body)
+    if not from_parties or not to_parties:
+        return False
+    return any(own_accounts.owns(*party) for party in from_parties) and any(
+        own_accounts.owns(*party) for party in to_parties
+    )
+
+
+def _parties(body: str):
+    found = {"from": [], "to": []}
+    for match in _PARTY_LINE_RE.finditer(body or ""):
+        raw = " ".join(match.group(2).split())
+        if "@" in raw:
+            continue
+        accounts = tuple(dict.fromkeys(_ACCOUNT_ENDING_RE.findall(raw) + _ACCOUNT_MASKED_RE.findall(raw)))
+        mobiles = tuple(dict.fromkeys(_MOBILE_ENDING_RE.findall(raw)))
+        name = _ACCOUNT_ENDING_RE.sub("", raw)
+        name = _UEN_RE.sub("", name)
+        name = " ".join(name.replace("*", " ").split()).strip(" -:")
+        found[match.group(1).casefold()].append((name, accounts, mobiles))
+    return found["from"], found["to"]
+
+
+def _nets_qr_shop(body: str) -> str:
+    match = _NETS_QR_SHOP_RE.search(body or "")
+    if match is None:
+        return ""
+    return _clean_shop(match.group(1)) or ""
+
+
+def _known_purchase_template(body: str) -> bool:
+    """A purchase shape this bot already understands. A loose amount, date, and card is not enough."""
+    if _first_purchase_clause(body) or _shop_before_date(body) or _shop_after_card(body):
+        return True
+    if _labeled_shop(body) or _nets_qr_shop(body):
+        return True
+    return _PURCHASE_CUE_RE.search(body or "") is not None
+
+
+def _known_account_payment(body: str) -> bool:
+    """Account payments this bot already understands. A loose A/C ending is not enough."""
+    text = body or ""
+    if re.search(r"nets\s+scan\s*&\s*pay", text, re.IGNORECASE) and re.search(
+        r"\bwas\s+successful\b", text, re.IGNORECASE
+    ):
+        return True
+    if _nets_qr_shop(text) or re.search(r"\bnets\s+qr\b", text, re.IGNORECASE):
+        return True
+    if re.search(r"we\s+refer\s+to\s+your\s+paynow\b", text, re.IGNORECASE):
+        return True
+    if re.search(r"\bwas\s+debited\b", text, re.IGNORECASE):
+        return True
+    if re.search(r"\bpaynow\b", text, re.IGNORECASE):
+        from_parties, to_parties = _parties(text)
+        if from_parties and to_parties:
+            return True
+    return False
+
+
+def _from_bank(addresses: tuple[str, ...]) -> bool:
+    for address in addresses or ():
+        host = address.split("@")[-1].casefold().strip().strip(">")
+        if any(host == name or host.endswith("." + name) for name in _BANK_HOSTS):
+            return True
+    return False
+
+
+def _host_is(addresses: tuple[str, ...], hosts: tuple[str, ...]) -> bool:
+    wanted = {host.casefold() for host in hosts}
+    for address in addresses or ():
+        host = address.split("@")[-1].casefold().strip().strip(">")
+        if host in wanted:
+            return True
+    return False
 
 
 def _one_amount(body: str) -> Decimal | None:
@@ -871,7 +1119,10 @@ def _fx_ask(
 
 
 def _account_ending_spans(body: str) -> tuple[tuple[int, int], ...]:
-    return tuple((match.start(), match.end()) for match in _ACCOUNT_ENDING_RE.finditer(body or ""))
+    text = body or ""
+    spans = [(match.start(), match.end()) for match in _ACCOUNT_ENDING_RE.finditer(text)]
+    spans.extend((match.start(), match.end()) for match in _ACCOUNT_MASKED_RE.finditer(text))
+    return tuple(spans)
 
 
 def _overlaps_account_ending(start: int, end: int, spans: tuple[tuple[int, int], ...]) -> bool:
@@ -881,11 +1132,18 @@ def _overlaps_account_ending(start: int, end: int, spans: tuple[tuple[int, int],
 def _last4s(body: str) -> tuple[str, ...]:
     spans = _account_ending_spans(body)
     found: list[str] = []
-    for regex in (_MASKED_GROUP_LAST4_RE, _MASKED_LAST4_RE, _LAST4_RE, _PAREN_LAST4_RE):
+    for regex in (
+        _MASKED_GROUP_LAST4_RE,
+        _MASKED_LAST4_RE,
+        _LAST4_RE,
+        _PAREN_LAST4_RE,
+        _CARD_ENDING_IN_RE,
+        _CARD_ENDING_COLON_RE,
+    ):
         for match in regex.finditer(body or ""):
             if _overlaps_account_ending(match.start(), match.end(), spans):
                 continue
-            value = match.group(1)
+            value = match.group(1)[-4:]
             if value not in found:
                 found.append(value)
     return tuple(found)
@@ -952,6 +1210,21 @@ def _first_purchase_clause(body: str) -> _PurchaseClause | None:
     )
 
 
+def _shop_before_date(body: str) -> _PurchaseClause | None:
+    """Shop written before the date, as in `at SAMPLE SHOP on 6 Dec 2026`."""
+    match = _SHOP_BEFORE_ON_RE.search(body or "")
+    if match is None:
+        return None
+    shop = _clean_shop(match.group(1))
+    if not shop or re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?", shop, re.IGNORECASE):
+        return None
+    return _PurchaseClause(
+        shop=shop,
+        expense_date=_parse_date_text(match.group(2)),
+        sentence=_sentence_around(body, match.start(), match.end()),
+    )
+
+
 def _shop_after_card(body: str) -> str | None:
     """Shop written after the card, as in `card (-1111) at SAMPLE SHOP`.
 
@@ -1008,11 +1281,22 @@ def _sentence_transfer_shop(body: str) -> str | None:
     return None
 
 
+_GIRO_PAYEE_RE = re.compile(r"\binward\s+dr\s*-\s*giro\s*,\s*([^,\n]+)", re.IGNORECASE)
+
+
+def _giro_payee(body: str) -> str | None:
+    """The name after `Inward DR - GIRO,`, such as IRAS. Not the generic PayNow title."""
+    match = _GIRO_PAYEE_RE.search(body or "")
+    if match is None:
+        return None
+    return _clean_shop(match.group(1))
+
+
 def _purchase_description(body: str, shop: str, payment_method: str) -> str:
     """Title for the row. A real shop wins. An empty shop never stays blank."""
     if shop:
         return shop
-    return _recipient_fallback(body) or _blank_payment_title(payment_method)
+    return _giro_payee(body) or _recipient_fallback(body) or _blank_payment_title(payment_method)
 
 
 def _recipient_fallback(body: str) -> str | None:

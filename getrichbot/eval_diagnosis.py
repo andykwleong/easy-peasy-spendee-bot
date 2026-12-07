@@ -17,6 +17,7 @@ from getrichbot.email_mail import REASON_NO_AMOUNT
 from getrichbot.email_mail import REASON_NO_CARD
 from getrichbot.email_mail import REASON_NO_CARD_MATCH
 from getrichbot.email_mail import REASON_NO_DATE
+from getrichbot.email_mail import REASON_UNKNOWN
 from getrichbot.email_mail import EmailDecision
 from getrichbot.email_mail import _EMAIL_RE
 from getrichbot.email_mail import _is_bank_account_payment
@@ -68,10 +69,15 @@ DIAGNOSE_REASONS = frozenset(
         REASON_FX_UNAVAILABLE,
         REASON_FX_UNKNOWN,
         REASON_FX_YEN,
+        REASON_UNKNOWN,
     }
 )
 _LOCAL_CURRENCY = {"", "SGD", "S$"}
-_NUMBER = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?")
+_NUMBER = re.compile(
+    r"(?<![\d,.])(?:\d{1,3}(?:,\d{3})+|\d+)\.\d+"
+    r"|(?<![\d,.])\.\d+"
+    r"|(?<![\d,.])(?:\d{1,3}(?:,\d{3})+|\d+)"
+)
 
 
 class CodeFix(NamedTuple):
@@ -330,6 +336,7 @@ def diagnose_unlogged(
     expense_records=None,
     stop_keyword=None,
     fx_fetch=None,
+    own_accounts=None,
 ) -> DiagnosisOutcome:
     if not (body or "").strip():
         return DiagnosisOutcome(None, MAIL_GONE)
@@ -351,9 +358,17 @@ def diagnose_unlogged(
             expense_records=expense_records,
             stop_keyword=stop_keyword,
             fx_fetch=fx_fetch,
+            own_accounts=own_accounts,
         )
     except Exception:
         return DiagnosisOutcome(None, OPENAI_UNAVAILABLE)
+    if decision.action == "skip":
+        return DiagnosisOutcome(None, "This mail is not a purchase, so I will not log it.")
+    if decision.action == "review":
+        return DiagnosisOutcome(
+            _from_rules(decision, reason_code or REASON_UNKNOWN, masked, methods, categories, fx_fetch),
+            "",
+        )
     reason_code = reason_code or decision.reason
     if decision.action == "log":
         return DiagnosisOutcome(
@@ -725,12 +740,20 @@ def _sheet_data_fix(mail_text: str, methods) -> str:
     )
 
 
+def _last4_written(last4: str, mail_text: str) -> bool:
+    """True when those 4 digits are the card, including the end of a longer Amex number."""
+    text = mail_text or ""
+    if re.search(rf"(?<!\d){re.escape(last4)}(?!\d)", text):
+        return True
+    return re.search(rf"(?i)\bcard\s+ending\s+in\s+\d*{re.escape(last4)}\b", text) is not None
+
+
 def _card_failure(last4: str, mail_text: str, methods, *, required: bool) -> str:
     if not last4:
         if required:
             return "The card last 4 is not in the mail, so I will not log it."
         return ""
-    if not re.search(rf"(?<!\d){re.escape(last4)}(?!\d)", mail_text or ""):
+    if not _last4_written(last4, mail_text):
         return "The card last 4 is not in the mail, so I will not log it."
     matches = match_cards_by_last4(last4, methods)
     if len(matches) != 1:

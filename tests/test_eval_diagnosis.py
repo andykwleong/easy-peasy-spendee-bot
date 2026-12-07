@@ -28,6 +28,8 @@ from getrichbot.eval_diagnosis import OPENAI_UNAVAILABLE
 from getrichbot.eval_diagnosis import KANJI_AMOUNT_MARK
 from getrichbot.eval_diagnosis import NEARBY_FOREIGN
 from getrichbot.eval_diagnosis import YEN_SIGN_UNCLEAR
+from getrichbot.eval_diagnosis import amount_in_text
+from getrichbot.own_accounts import household_accounts
 from getrichbot.eval_diagnosis import cursor_prompt
 from getrichbot.eval_diagnosis import diagnose_unlogged
 from getrichbot.eval_diagnosis import diagnosis_key
@@ -81,6 +83,7 @@ def _diagnose(
     categories=("Food", "Income - misc"),
     reason=REASON_NO_AMOUNT,
     fx_fetch=_offline,
+    own_accounts=None,
 ):
     config = config_with()
     calls = []
@@ -104,6 +107,7 @@ def _diagnose(
         today=TODAY,
         ask_model=ask,
         fx_fetch=fx_fetch,
+        own_accounts=own_accounts,
     )
     return outcome, calls
 
@@ -784,3 +788,86 @@ class DashboardDiagnosisTests(unittest.TestCase):
         self.assertEqual(second_status, 200)
         self.assertIn("Already approved", body_json(second_payload)["message"])
         self.assertEqual(len(writer.rows), 1)
+
+
+class LeadingDotDiagnosisTests(unittest.TestCase):
+    def test_cents_match_a_leading_dot_and_a_plain_95_does_not(self):
+        self.assertTrue(amount_in_text(Decimal("0.95"), "SGD .95"))
+        self.assertTrue(amount_in_text(Decimal("0.95"), "S$.95"))
+        self.assertTrue(amount_in_text(Decimal("0.95"), "SGD.95"))
+        self.assertFalse(amount_in_text(Decimal("95"), "SGD .95"))
+        self.assertFalse(amount_in_text(Decimal("95.00"), "S$.95"))
+        self.assertTrue(amount_in_text(Decimal("95"), "SGD 95"))
+        self.assertFalse(amount_in_text(Decimal("0.95"), "SGD 95"))
+
+    def test_rules_log_the_cents_without_calling_the_model(self):
+        mail = (
+            "A transaction of SGD .95 was made with your UOB Card ending 1111 "
+            "on 20 May 2026 at SAMPLE SHOP."
+        )
+        outcome, calls = _diagnose(
+            mail,
+            _read(amount="95", card_last4="1111"),
+            methods=config_with(last4="1111").payment_methods,
+            categories=("Food", "Income - misc", "Shopping - Person A"),
+        )
+        self.assertEqual(calls, [])
+        self.assertTrue(outcome.diagnosis.approve)
+        self.assertEqual(outcome.diagnosis.proposal.sgd_amount, "0.95")
+        self.assertNotIn("95.00", outcome.diagnosis.what_i_will_do)
+
+    def test_a_model_answer_of_95_is_refused_for_a_leading_dot(self):
+        mail = "A transaction of SGD .95 was made with your UOB Card ending 1111 at SAMPLE SHOP."
+        methods = config_with(last4="1111").payment_methods
+        for amount in ("0.95", ".95"):
+            outcome, calls = _diagnose(
+                mail,
+                _read(amount=amount, card_last4="1111", expense_date="2026-05-20"),
+                methods=methods,
+                reason=REASON_NO_DATE,
+            )
+            self.assertEqual(len(calls), 1, amount)
+            self.assertTrue(outcome.diagnosis.approve, amount)
+            self.assertEqual(outcome.diagnosis.proposal.sgd_amount, "0.95", amount)
+            self.assertNotIn("95.00", outcome.diagnosis.proposal.sgd_amount, amount)
+        refused, _calls = _diagnose(
+            mail,
+            _read(amount="95", card_last4="1111", expense_date="2026-05-20"),
+            methods=methods,
+            reason=REASON_NO_DATE,
+        )
+        self.assertFalse(refused.diagnosis.approve)
+        self.assertEqual(refused.diagnosis.proposal.sgd_amount, "")
+        self.assertNotIn("95.00", refused.diagnosis.what_i_will_do)
+        self.assertIn("not in the mail", refused.diagnosis.failed_check)
+
+    def test_a_skipped_giro_does_not_call_the_model(self):
+        mail = (
+            "Your GIRO deduction is successful.\n"
+            "Paying to: SAMPLE BROKER\n"
+            "Payment amount: SGD 50.00"
+        )
+        outcome, calls = _diagnose(mail, _read(amount="27.59"), reason=REASON_NO_AMOUNT)
+        self.assertEqual(calls, [])
+        self.assertIsNone(outcome.diagnosis)
+
+
+class OwnAccountDiagnosisTests(unittest.TestCase):
+    def test_an_own_account_transfer_is_not_approved(self):
+        mail = "\n".join(
+            (
+                "We refer to your FAST Interbank Funds Transfer transaction dated 05 Dec.",
+                "Date & Time: 05 Dec 11:14 (SGT)",
+                "Amount: SGD20.00",
+                "From: Sample Joint Account A/C ending 1111",
+                "To: Sample Person A/C ending 2222",
+            )
+        )
+        outcome, calls = _diagnose(
+            mail,
+            _read(amount="20.00"),
+            reason=REASON_NO_AMOUNT,
+            own_accounts=household_accounts("1111,2222", "PERSON A NAME, PERSON B NAME"),
+        )
+        self.assertEqual(calls, [])
+        self.assertIsNone(outcome.diagnosis)

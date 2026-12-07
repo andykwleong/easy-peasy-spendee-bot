@@ -87,6 +87,11 @@ _ACCOUNT_ENDING_RE = re.compile(
     r"(?<![A-Za-z])(?:a/c|account)\s+ending\s*[:\-]?\s*(\d{4})\b",
     re.IGNORECASE,
 )
+# `a/c XXXXXX3333` is the account, not a card whose last 4 is 3333.
+_ACCOUNT_MASKED_RE = re.compile(
+    r"(?<![A-Za-z])(?:a/c|account)\s+(?:ending\s*[:\-]?\s*)?[*xX•]{2,}\s*(\d{4})\b",
+    re.IGNORECASE,
+)
 _MASKED_GROUP_LAST4_RE = re.compile(r"(?:[*xX]{2,4}(?:[-\s]+[*xX]{2,4}){2,}[-\s]+)(\d{4})\b")
 _MASKED_LAST4_RE = re.compile(r"(?:[*xX]{2,}|•{2,})\s*(\d{4})(?!\d)")
 _PAREN_LAST4_RE = re.compile(r"\bcard\s*\(\s*-\s*(\d{4})\s*\)", re.IGNORECASE)
@@ -103,8 +108,11 @@ _BANK_HOSTS = (
     "uobgroup.com",
     "americanexpress.com",
     "citibank.com",
+    "citibank.com.sg",
     "ocbc.com",
     "hsbc.com",
+    "hsbc.com.sg",
+    "hsbc.com.hk",
 )
 _MARKETING_HOSTS = ("marketing.citibank.com.sg", "services.citibank.com.sg")
 _SLASH_DATE = r"\d{1,2}/\d{1,2}/(?:\d{4}|\d{2})"
@@ -179,6 +187,7 @@ _BILL_PAYMENT_RE = re.compile(
     re.IGNORECASE,
 )
 _BILL_DUE_RE = re.compile(r"payment due alert|due to be deducted by giro", re.IGNORECASE)
+_CITI_DUE_RE = re.compile(r"credit card\s*/\s*ready credit payment due\b", re.IGNORECASE)
 _CITI_PAYMENT_RE = re.compile(r"credit card\s*/\s*ready credit payment received", re.IGNORECASE)
 _NOT_PURCHASE_RE = re.compile(r"payment controls alerts|monthly spend limit", re.IGNORECASE)
 _AMEX_STATEMENT_RE = re.compile(r"your latest online statement is now ready to view", re.IGNORECASE)
@@ -567,7 +576,12 @@ def _purchase_decision(
 
 
 def _is_bank_account_payment(body: str) -> bool:
-    return bool(_ACCOUNT_ENDING_RE.search(body or "")) and not _last4s(body)
+    return _has_account_marker(body) and not _last4s(body)
+
+
+def _has_account_marker(body: str) -> bool:
+    text = body or ""
+    return _ACCOUNT_ENDING_RE.search(text) is not None or _ACCOUNT_MASKED_RE.search(text) is not None
 
 
 def _bank_account_decision(
@@ -616,6 +630,11 @@ def _bank_account_decision(
     if blocked is not None:
         return blocked
     amount, note = _priced_amount(hit, expense_date, fx_fetch, with_fee=False)
+    action = "log"
+    reason = REASON_LOGGED
+    if _from_bank(addresses) and not _known_account_payment(body):
+        action = "review"
+        reason = REASON_UNKNOWN
     chosen_category = purchase_category(
         body,
         shop,
@@ -627,7 +646,7 @@ def _bank_account_decision(
         stop_keyword,
     )
     return EmailDecision(
-        action="log",
+        action=action,
         kind="purchase",
         amount=amount,
         shop=shop,
@@ -637,7 +656,7 @@ def _bank_account_decision(
         payment_method=PAYNOW_METHOD,
         description=shop,
         shop_choices=chosen_category.choices,
-        reason=REASON_LOGGED,
+        reason=reason,
         category_source=chosen_category.source or "none",
         fx_note=note,
         original_amount=hit.amount if hit is not None else None,
@@ -799,7 +818,7 @@ def _skip_decision(
         return _skip(REASON_STATEMENT)
     if _CITI_PAYMENT_RE.search(flat) or _BILL_PAYMENT_RE.search(text):
         return _skip(REASON_BILL_PAYMENT)
-    if _BILL_DUE_RE.search(text):
+    if _BILL_DUE_RE.search(text) or _CITI_DUE_RE.search(flat):
         return _skip(REASON_BILL_DUE)
     if _NOT_PURCHASE_RE.search(text):
         return _skip(REASON_NOT_PURCHASE)
@@ -836,7 +855,7 @@ def _parties(body: str):
         raw = " ".join(match.group(2).split())
         if "@" in raw:
             continue
-        accounts = tuple(dict.fromkeys(_ACCOUNT_ENDING_RE.findall(raw)))
+        accounts = tuple(dict.fromkeys(_ACCOUNT_ENDING_RE.findall(raw) + _ACCOUNT_MASKED_RE.findall(raw)))
         mobiles = tuple(dict.fromkeys(_MOBILE_ENDING_RE.findall(raw)))
         name = _ACCOUNT_ENDING_RE.sub("", raw)
         name = _UEN_RE.sub("", name)
@@ -856,9 +875,29 @@ def _known_purchase_template(body: str) -> bool:
     """A purchase shape this bot already understands. A loose amount, date, and card is not enough."""
     if _first_purchase_clause(body) or _shop_before_date(body) or _shop_after_card(body):
         return True
-    if _labeled_shop(body) or _nets_qr_shop(body) or _ACCOUNT_ENDING_RE.search(body or ""):
+    if _labeled_shop(body) or _nets_qr_shop(body):
         return True
     return _PURCHASE_CUE_RE.search(body or "") is not None
+
+
+def _known_account_payment(body: str) -> bool:
+    """Account payments this bot already understands. A loose A/C ending is not enough."""
+    text = body or ""
+    if re.search(r"nets\s+scan\s*&\s*pay", text, re.IGNORECASE) and re.search(
+        r"\bwas\s+successful\b", text, re.IGNORECASE
+    ):
+        return True
+    if _nets_qr_shop(text) or re.search(r"\bnets\s+qr\b", text, re.IGNORECASE):
+        return True
+    if re.search(r"we\s+refer\s+to\s+your\s+paynow\b", text, re.IGNORECASE):
+        return True
+    if re.search(r"\bwas\s+debited\b", text, re.IGNORECASE):
+        return True
+    if re.search(r"\bpaynow\b", text, re.IGNORECASE):
+        from_parties, to_parties = _parties(text)
+        if from_parties and to_parties:
+            return True
+    return False
 
 
 def _from_bank(addresses: tuple[str, ...]) -> bool:
@@ -1055,7 +1094,10 @@ def _fx_ask(
 
 
 def _account_ending_spans(body: str) -> tuple[tuple[int, int], ...]:
-    return tuple((match.start(), match.end()) for match in _ACCOUNT_ENDING_RE.finditer(body or ""))
+    text = body or ""
+    spans = [(match.start(), match.end()) for match in _ACCOUNT_ENDING_RE.finditer(text)]
+    spans.extend((match.start(), match.end()) for match in _ACCOUNT_MASKED_RE.finditer(text))
+    return tuple(spans)
 
 
 def _overlaps_account_ending(start: int, end: int, spans: tuple[tuple[int, int], ...]) -> bool:

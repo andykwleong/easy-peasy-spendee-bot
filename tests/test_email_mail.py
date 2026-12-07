@@ -44,6 +44,7 @@ from getrichbot.sheets import expense_message_column
 from getrichbot.shop_category import categorize_email_shop
 from getrichbot.shop_category import shop_choice_state_key
 from getrichbot.fx import clear_rate_cache
+from getrichbot.gmail_api import parse_gmail_message
 from getrichbot.gmail_watch import BACKLOG_KEY
 from getrichbot.gmail_watch import FX_HOLD_KEY
 from getrichbot.gmail_watch import HISTORY_KEY
@@ -1928,13 +1929,25 @@ class BankIntakeTests(unittest.TestCase):
         self.assertEqual(skipped.action, "skip")
         self.assertEqual(skipped.reason, REASON_GIRO)
         tax = (
-            "A transaction of SGD 27.59 was debited from your a/c XXXXXX1111 "
+            "A transaction of SGD27.59 was debited from your a/c XXXXXX3333 "
             "at 05:37PM 6-Nov-2026, SGT. Ref: Inward DR - GIRO, SAMPLE TAX, Income Tax."
         )
-        logged = decide("UOB Transaction Alert", tax, config_with(last4="1111"), own_accounts=OWN)
+        logged = decide(
+            "UOB Transaction Alert",
+            tax,
+            config_with(last4="1111"),
+            categories=("Food", "Income tax", INCOME_MISC),
+            own_accounts=OWN,
+            addresses=bank_addresses("unialerts@uobgroup.com"),
+        )
         self.assertEqual(logged.action, "log")
         self.assertEqual(logged.amount, Decimal("27.59"))
+        self.assertEqual(logged.expense_date, date(2026, 11, 6))
+        self.assertEqual(logged.payment_method, PAYNOW_METHOD)
+        self.assertEqual(logged.last4, "")
+        self.assertEqual(logged.category, "Income tax")
         self.assertNotEqual(logged.reason, REASON_GIRO)
+        self.assertNotEqual(logged.reason, REASON_NO_CARD_MATCH)
 
     def test_a_transfer_between_own_accounts_is_skipped_both_ways(self):
         def body(source: str, destination: str) -> str:
@@ -2438,19 +2451,41 @@ class SampleRowTests(unittest.TestCase):
 
     def test_s15_uob_income_tax_giro_is_logged(self):
         body = (
-            "A transaction of SGD27.59 was debited from your a/c XXXXXX1111 "
+            "A transaction of SGD27.59 was debited from your a/c XXXXXX3333 "
             "at 05:37PM 6-Nov-2026, SGT. Ref: Inward DR - GIRO, SAMPLE TAX, Income Tax."
         )
         decision = decide(
             "UOB Transaction Alert",
             body,
             config_with(last4="1111"),
+            categories=("Food", "Income tax", INCOME_MISC),
             own_accounts=OWN,
             addresses=bank_addresses("unialerts@uobgroup.com"),
         )
         self.assertEqual(decision.action, "log")
         self.assertEqual(decision.amount, Decimal("27.59"))
+        self.assertEqual(decision.expense_date, date(2026, 11, 6))
+        self.assertEqual(decision.payment_method, PAYNOW_METHOD)
+        self.assertEqual(decision.last4, "")
+        self.assertEqual(decision.category, "Income tax")
         self.assertNotEqual(decision.reason, REASON_GIRO)
+        self.assertNotEqual(decision.reason, REASON_NO_CARD_MATCH)
+        self.assertNotIn("could not match one card", decision.text)
+        for shape in (
+            "debited from your account XXXXXX3333 at 05:37PM 6-Nov-2026",
+            "debited from your a/c ending 3333 at 05:37PM 6-Nov-2026",
+            "debited from your account ending 3333 at 05:37PM 6-Nov-2026",
+        ):
+            other = decide(
+                "UOB Transaction Alert",
+                f"A transaction of SGD27.59 was {shape}, SGT. Ref: Inward DR - GIRO, SAMPLE TAX, Income Tax.",
+                config_with(last4="1111"),
+                categories=("Food", "Income tax", INCOME_MISC),
+                addresses=bank_addresses("unialerts@uobgroup.com"),
+            )
+            self.assertEqual(other.action, "log", shape)
+            self.assertEqual(other.payment_method, PAYNOW_METHOD, shape)
+            self.assertEqual(other.last4, "", shape)
 
     def test_s16_spend_limit_update_is_skipped(self):
         body = "\n".join(
@@ -2638,6 +2673,235 @@ class SampleRowTests(unittest.TestCase):
         stored = json.loads(state.values[diagnosis_key("unknown-mail")])
         self.assertTrue(stored["approve"])
         self.assertEqual(stored["proposal"]["sgd_amount"], "12.30")
+
+    def test_masked_account_digits_are_paynow_even_when_that_last_4_is_also_a_card(self):
+        body = (
+            "A transaction of SGD27.59 was debited from your a/c XXXXXX1111 "
+            "at 05:37PM 6-Nov-2026, SGT. Ref: Inward DR - GIRO, SAMPLE TAX, Income Tax."
+        )
+        decision = decide(
+            "UOB Transaction Alert",
+            body,
+            config_with(last4="1111"),
+            categories=("Food", "Income tax", INCOME_MISC),
+            addresses=bank_addresses("unialerts@uobgroup.com"),
+        )
+        self.assertEqual(decision.action, "log")
+        self.assertEqual(decision.payment_method, PAYNOW_METHOD)
+        self.assertEqual(decision.last4, "")
+        self.assertNotEqual(decision.payment_method, "UOB Sample Visa")
+
+    def test_income_tax_debit_does_not_ask_in_telegram(self):
+        service, mailbox, state, writer = service_for(
+            config_with(last4="1111"),
+            ("Food", "Income tax", INCOME_MISC),
+        )
+        service.diagnosis_enabled = True
+
+        def ask(*_args):
+            raise AssertionError("model")
+
+        service.ask_model = ask
+        state.set(HISTORY_KEY, "100")
+        mailbox.added = ["tax-mail"]
+        mailbox.messages["tax-mail"] = (
+            "UOB Transaction Alert",
+            "A transaction of SGD27.59 was debited from your a/c XXXXXX3333 "
+            "at 05:37PM 6-Nov-2026, SGT. Ref: Inward DR - GIRO, SAMPLE TAX, Income Tax.",
+            bank_addresses("unialerts@uobgroup.com"),
+        )
+        sent = []
+        service._notify = sent.append
+        service._notifier_bound = True
+        service.process_notification("200")
+        self.assertEqual(len(writer.rows), 1)
+        self.assertEqual(writer.rows[0].amount, Decimal("27.59"))
+        self.assertEqual(writer.rows[0].payment_method, PAYNOW_METHOD)
+        self.assertEqual(writer.rows[0].category, "Income tax")
+        self.assertNotIn("could not match one card", " ".join(sent))
+        self.assertNotIn("was missing", " ".join(sent))
+
+    @unittest.expectedFailure  # passes once PR #72 html_to_text is merged
+    def test_html_only_fast_transfer_skips_own_account(self):
+        html = (
+            "<html><body><p>We refer to your FAST Interbank Funds Transfer transaction dated 05 Dec. "
+            "We are pleased to confirm that the transaction was completed.</p><table>"
+            "<tr><td>Date &amp; Time:</td><td>05 Dec 11:14 (SGT)</td></tr>"
+            "<tr><td>Amount:</td><td>SGD 20.00</td></tr>"
+            "<tr><td>From:</td><td>Sample Joint Account A/C ending 2222</td></tr>"
+            "<tr><td>To:</td><td>PERSON A NAME A/C ending 3333</td></tr>"
+            "</table></body></html>"
+        )
+        encoded = base64.urlsafe_b64encode(html.encode()).decode().rstrip("=")
+        fetched = parse_gmail_message(
+            {
+                "payload": {
+                    "mimeType": "text/html",
+                    "headers": [
+                        {"name": "Subject", "value": "iBanking Alerts"},
+                        {"name": "From", "value": "ibanking.alert@dbs.com"},
+                    ],
+                    "body": {"data": encoded},
+                    "parts": [],
+                }
+            }
+        )
+        decision = decide(
+            fetched.subject,
+            fetched.body,
+            config_with(last4="1111"),
+            own_accounts=household_accounts("2222,3333", "PERSON A NAME, PERSON B NAME"),
+            addresses=fetched.addresses or bank_addresses("ibanking.alert@dbs.com"),
+        )
+        self.assertEqual(decision.action, "skip")
+        self.assertEqual(decision.reason, REASON_OWN_ACCOUNT)
+
+    def test_unknown_citi_and_hsbc_mail_waits_for_approval(self):
+        body = "This note is not a purchase template. SGD 12.30 on 1 Dec 2026. card ending 1111."
+        for sender in ("alerts@citibank.com.sg", "cards@notification.hsbc.com.hk", "news@hsbc.com.sg"):
+            decision = decide(
+                "A note from the bank",
+                body,
+                config_with(last4="1111"),
+                addresses=bank_addresses(sender),
+            )
+            self.assertEqual(decision.action, "review", sender)
+            self.assertEqual(decision.reason, REASON_UNKNOWN, sender)
+        citi = "\n".join(
+            (
+                "We would like to inform you that there is a charge made on your Sample Card:",
+                "Account number: XXXX-XXXX-XXXX-1111",
+                "Transaction date: 27/11/26",
+                "Transaction amount: SGD18.50",
+                "Transaction details : SAMPLE SHOP",
+            )
+        )
+        logged = decide(
+            "Citi Alerts - Credit Card Transaction",
+            citi,
+            config_with(last4="1111"),
+            addresses=bank_addresses("alerts@citibank.com.sg"),
+        )
+        self.assertEqual(logged.action, "log")
+        self.assertEqual(logged.amount, Decimal("18.50"))
+        self.assertEqual(logged.last4, "1111")
+        hsbc = "\n".join(
+            (
+                "Please note there was a transaction made on your credit card.",
+                "Card Number",
+                "XXXX-XXXX-XXXX-1111",
+                "Transaction Date",
+                "06/DEC/2026",
+                "Transaction Amount",
+                "SGD18.50",
+                "Description",
+                "SAMPLE SHOP",
+            )
+        )
+        hsbc_logged = decide(
+            "Transaction Alerts",
+            hsbc,
+            config_with(last4="1111"),
+            addresses=bank_addresses("alerts@notification.hsbc.com.hk"),
+        )
+        self.assertEqual(hsbc_logged.action, "log")
+        self.assertEqual(hsbc_logged.shop, "SAMPLE SHOP")
+        marketing = decide(
+            "A bonus offer",
+            body,
+            config_with(last4="1111"),
+            addresses=bank_addresses("news@marketing.citibank.com.sg"),
+        )
+        self.assertEqual(marketing.action, "skip")
+        self.assertEqual(marketing.reason, REASON_MARKETING)
+
+    def test_unknown_citi_mail_does_not_write_or_call_the_model(self):
+        service, mailbox, state, writer = service_for(config_with(last4="1111"))
+        service.diagnosis_enabled = True
+        calls = []
+
+        def ask(*_args):
+            calls.append("model")
+            raise AssertionError("model")
+
+        service.ask_model = ask
+        state.set(HISTORY_KEY, "100")
+        mailbox.added = ["citi-unknown"]
+        mailbox.messages["citi-unknown"] = (
+            "A note from the bank",
+            "This note is not a purchase template. SGD 12.30 on 1 Dec 2026. card ending 1111.",
+            bank_addresses("alerts@citibank.com.sg"),
+        )
+        sent = []
+        service._notify = sent.append
+        service._notifier_bound = True
+        service.process_notification("200")
+        service._diagnosis_queue.join()
+        self.assertEqual(writer.rows, [])
+        self.assertEqual(sent, [])
+        self.assertEqual(calls, [])
+        self.assertEqual(state.values["gmail_message_id:citi-unknown"], "review")
+        stored = json.loads(state.values[diagnosis_key("citi-unknown")])
+        self.assertTrue(stored["approve"])
+        self.assertEqual(stored["proposal"]["sgd_amount"], "12.30")
+
+    def test_a_loose_account_ending_note_waits_for_approval(self):
+        body = "Please note SGD 88.00 was taken on 1 Dec 2026 from A/C ending 2222 for REFERENCE ONLY."
+        decision = decide(
+            "A note from the bank",
+            body,
+            config_with(last4="1111"),
+            own_accounts=OWN,
+            addresses=bank_addresses("ibanking.alert@dbs.com"),
+        )
+        self.assertEqual(decision.action, "review")
+        self.assertEqual(decision.reason, REASON_UNKNOWN)
+        self.assertEqual(decision.payment_method, PAYNOW_METHOD)
+        self.assertNotEqual(decision.action, "log")
+        service, mailbox, state, writer = service_for(config_with(last4="1111"))
+        service.diagnosis_enabled = True
+        calls = []
+
+        def ask(*_args):
+            calls.append("model")
+            raise AssertionError("model")
+
+        service.ask_model = ask
+        state.set(HISTORY_KEY, "100")
+        mailbox.added = ["loose-account"]
+        mailbox.messages["loose-account"] = (
+            "A note from the bank",
+            body,
+            bank_addresses("ibanking.alert@dbs.com"),
+        )
+        sent = []
+        service._notify = sent.append
+        service._notifier_bound = True
+        service.process_notification("200")
+        service._diagnosis_queue.join()
+        self.assertEqual(writer.rows, [])
+        self.assertEqual(sent, [])
+        self.assertEqual(calls, [])
+        self.assertEqual(state.values["gmail_message_id:loose-account"], "review")
+        stored = json.loads(state.values[diagnosis_key("loose-account")])
+        self.assertTrue(stored["approve"])
+        self.assertEqual(stored["proposal"]["sgd_amount"], "88.00")
+
+    def test_citi_payment_due_with_an_amount_is_skipped(self):
+        body = "Transaction Amount : SGD 18.19\nWe will write again when there is more to say."
+        for subject in (
+            "Citi Alerts - Credit Card/Ready Credit Payment Due",
+            "Citi Alerts – Credit Card /Ready Credit Payment Due",
+        ):
+            decision = decide(
+                subject,
+                body,
+                sample_card("4634"),
+                addresses=bank_addresses("alerts@citibank.com.sg"),
+            )
+            self.assertEqual(decision.action, "skip", subject)
+            self.assertEqual(decision.reason, REASON_BILL_DUE, subject)
+            self.assertNotEqual(decision.action, "ask", subject)
 
     def test_blank_own_account_lists_warn_once(self):
         reset_own_account_warning()

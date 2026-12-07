@@ -11,6 +11,7 @@ from getrichbot.sheet_changes import SETTLE_CAP_SECONDS
 from getrichbot.sheet_changes import SETTLE_SECONDS
 from getrichbot.sheet_changes import SheetChanges
 from getrichbot.sheets import SheetsClient
+from getrichbot.sheets import card_usage_description_column
 
 WATCHED = frozenset({"Raw Expenses", "Card Usage"})
 
@@ -274,6 +275,29 @@ class SheetWriteMarkTests(unittest.TestCase):
 
         self.assertEqual(changes.mark(), before)
         client.service.spreadsheets().values().batchUpdate.assert_not_called()
+
+    def test_title_update_writes_only_the_description_cell(self):
+        client, _changes = self._client()
+        client.service = MagicMock()
+
+        client.update_expense_record("Raw Expenses", 4, description="SAMPLE PERSON")
+
+        data = client.service.spreadsheets().values().batchUpdate.call_args.kwargs["body"]["data"]
+        self.assertEqual(data, [{"range": "Raw Expenses!I4", "values": [["SAMPLE PERSON"]]}])
+
+    def test_card_usage_title_column_follows_existing_payment_columns(self):
+        self.assertEqual(card_usage_description_column(False, False), "I")
+        self.assertEqual(card_usage_description_column(True, False), "J")
+        self.assertEqual(card_usage_description_column(True, True), "K")
+        self.assertEqual(card_usage_description_column(False, True), "J")
+
+        client, _changes = self._client()
+        client.service = MagicMock()
+        client.has_payment_owner_column = lambda sheet_name: True
+        client.has_payment_channel_column = lambda sheet_name: True
+        client.update_card_usage_record("Card Usage", 5, description="SAMPLE PERSON")
+        data = client.service.spreadsheets().values().batchUpdate.call_args.kwargs["body"]["data"]
+        self.assertEqual(data, [{"range": "Card Usage!K5", "values": [["SAMPLE PERSON"]]}])
 
     def test_sent_cell_update_moves_the_mark(self):
         client, changes = self._client()

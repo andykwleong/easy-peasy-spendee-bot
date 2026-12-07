@@ -698,10 +698,29 @@ function renderTransaction(row) {
       render();
       return;
     }
-    const input = fix.closest("article").querySelector('input[aria-label="Amount"]');
-    const amount = finishedAmount(input, row);
+    const article = fix.closest("article");
+    const titleInput = article.querySelector('input[aria-label="Title"]');
+    const title = finishedTitle(titleInput, row);
+    const amount = finishedAmount(article.querySelector('input[aria-label="Amount"]'), row);
+    if (titleInput) {
+      const typed = titleInput.value.trim();
+      if (!typed) {
+        state.savedNote = "Type a title. An empty title was not saved.";
+        render();
+        return;
+      }
+      if (typed.length > 80) {
+        state.savedNote = "A title can be 80 characters at most. Nothing was saved.";
+        render();
+        return;
+      }
+    }
     state.editingId = "";
     state.savedNote = "";
+    if (title) {
+      saveEdit(row, "title", title);
+      return;
+    }
     if (amount) {
       saveEdit(row, "amount", amount);
       return;
@@ -862,6 +881,7 @@ async function confirmDelete() {
 function renderEditor(row) {
   const box = el("div", "edit-box");
   const fields = fieldsFor(row);
+  if (fields.indexOf("title") !== -1) box.append(editTitle(row));
   if (row.kind === "card_only") {
     const wrap = el("span", "edit-control");
     wrap.append(claimButton(row, "Add a category - not claimable", "expense"));
@@ -880,9 +900,9 @@ function renderEditor(row) {
 }
 
 function fieldsFor(row) {
-  if (row.kind === "card_only") return ["amount", "card", "channel"];
-  if (row.kind === "income" || row.kind === "fixed") return ["category", "amount"];
-  return ["category", "amount", "card", "channel"];
+  if (row.kind === "card_only") return ["title", "amount", "card", "channel"];
+  if (row.kind === "income" || row.kind === "fixed") return ["title", "category", "amount"];
+  return ["title", "category", "amount", "card", "channel"];
 }
 
 function categoryEditor(row) {
@@ -966,6 +986,38 @@ function editChannel(row) {
   return editSelect("Channel", channels, row.payment_channel, (value) => {
     if (value && value !== row.payment_channel) saveEdit(row, "channel", value);
   });
+}
+
+function editTitle(row) {
+  const input = document.createElement("input");
+  input.type = "text";
+  input.maxLength = 80;
+  input.value = String(row.description || "").trim();
+  input.setAttribute("aria-label", "Title");
+  const commit = () => {
+    const cleaned = input.value.trim();
+    const current = String(row.description || "").trim();
+    if (cleaned === current) return;
+    if (!cleaned) {
+      state.savedNote = "Type a title. An empty title was not saved.";
+      render();
+      return;
+    }
+    if (cleaned.length > 80) {
+      state.savedNote = "A title can be 80 characters at most. Nothing was saved.";
+      render();
+      return;
+    }
+    saveEdit(row, "title", cleaned);
+  };
+  input.addEventListener("change", commit);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      input.blur();
+    }
+  });
+  return editField("Title", input);
 }
 
 function editAmount(row) {
@@ -1982,6 +2034,14 @@ function categoryLabel(row) {
   if (row.kind === "card_only") return "Claimable - Added to card expense only";
   if (expenseCategoryIsBlank(row)) return "No category";
   return row.category || row.kind;
+}
+
+function finishedTitle(input, row) {
+  if (!input) return "";
+  const cleaned = input.value.trim();
+  const current = String(row.description || "").trim();
+  if (!cleaned || cleaned === current || cleaned.length > 80) return "";
+  return cleaned;
 }
 
 function finishedAmount(input, row) {

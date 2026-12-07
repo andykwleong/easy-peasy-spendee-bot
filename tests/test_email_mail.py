@@ -1930,7 +1930,7 @@ class BankIntakeTests(unittest.TestCase):
         self.assertEqual(skipped.reason, REASON_GIRO)
         tax = (
             "A transaction of SGD27.59 was debited from your a/c XXXXXX3333 "
-            "at 05:37PM 6-Nov-2026, SGT. Ref: Inward DR - GIRO, SAMPLE TAX, Income Tax."
+            "at 05:37PM 6-Nov-2026, SGT. Ref: Inward DR - GIRO, IRAS, TAXS, Income Tax."
         )
         logged = decide(
             "UOB Transaction Alert",
@@ -1979,10 +1979,16 @@ class BankIntakeTests(unittest.TestCase):
             )
         )
         blank = household_accounts("", "")
-        decision = decide("iBanking Alerts", body, config_with(last4="1111"), own_accounts=blank)
-        self.assertEqual(decision.action, "log")
-        self.assertEqual(decision.payment_method, PAYNOW_METHOD)
-        self.assertEqual(decision.amount, Decimal("20.00"))
+        decision = decide(
+            "iBanking Alerts",
+            body,
+            config_with(last4="1111"),
+            own_accounts=blank,
+            addresses=bank_addresses("ibanking.alert@dbs.com"),
+        )
+        self.assertEqual(decision.action, "review")
+        self.assertEqual(decision.reason, REASON_UNKNOWN)
+        self.assertNotEqual(decision.action, "log")
 
     def test_paynow_to_someone_else_stays_an_expense(self):
         body = "\n".join(
@@ -2452,7 +2458,7 @@ class SampleRowTests(unittest.TestCase):
     def test_s15_uob_income_tax_giro_is_logged(self):
         body = (
             "A transaction of SGD27.59 was debited from your a/c XXXXXX3333 "
-            "at 05:37PM 6-Nov-2026, SGT. Ref: Inward DR - GIRO, SAMPLE TAX, Income Tax."
+            "at 05:37PM 6-Nov-2026, SGT. Ref: Inward DR - GIRO, IRAS, TAXS, Income Tax."
         )
         decision = decide(
             "UOB Transaction Alert",
@@ -2468,9 +2474,15 @@ class SampleRowTests(unittest.TestCase):
         self.assertEqual(decision.payment_method, PAYNOW_METHOD)
         self.assertEqual(decision.last4, "")
         self.assertEqual(decision.category, "Income tax")
+        self.assertEqual(decision.description, "IRAS")
         self.assertNotEqual(decision.reason, REASON_GIRO)
         self.assertNotEqual(decision.reason, REASON_NO_CARD_MATCH)
         self.assertNotIn("could not match one card", decision.text)
+        notice = email_logged_text(
+            build_expense_row(decision, chat_id=-100, now=datetime(2026, 11, 6, 17, 37, tzinfo=SINGAPORE))
+        )
+        self.assertIn("Logged $27.59 at IRAS to Income tax", notice)
+        self.assertIn("PayNow", notice)
         for shape in (
             "debited from your account XXXXXX3333 at 05:37PM 6-Nov-2026",
             "debited from your a/c ending 3333 at 05:37PM 6-Nov-2026",
@@ -2478,7 +2490,7 @@ class SampleRowTests(unittest.TestCase):
         ):
             other = decide(
                 "UOB Transaction Alert",
-                f"A transaction of SGD27.59 was {shape}, SGT. Ref: Inward DR - GIRO, SAMPLE TAX, Income Tax.",
+                f"A transaction of SGD27.59 was {shape}, SGT. Ref: Inward DR - GIRO, IRAS, TAXS, Income Tax.",
                 config_with(last4="1111"),
                 categories=("Food", "Income tax", INCOME_MISC),
                 addresses=bank_addresses("unialerts@uobgroup.com"),
@@ -2677,7 +2689,7 @@ class SampleRowTests(unittest.TestCase):
     def test_masked_account_digits_are_paynow_even_when_that_last_4_is_also_a_card(self):
         body = (
             "A transaction of SGD27.59 was debited from your a/c XXXXXX1111 "
-            "at 05:37PM 6-Nov-2026, SGT. Ref: Inward DR - GIRO, SAMPLE TAX, Income Tax."
+            "at 05:37PM 6-Nov-2026, SGT. Ref: Inward DR - GIRO, IRAS, TAXS, Income Tax."
         )
         decision = decide(
             "UOB Transaction Alert",
@@ -2707,7 +2719,7 @@ class SampleRowTests(unittest.TestCase):
         mailbox.messages["tax-mail"] = (
             "UOB Transaction Alert",
             "A transaction of SGD27.59 was debited from your a/c XXXXXX3333 "
-            "at 05:37PM 6-Nov-2026, SGT. Ref: Inward DR - GIRO, SAMPLE TAX, Income Tax.",
+            "at 05:37PM 6-Nov-2026, SGT. Ref: Inward DR - GIRO, IRAS, TAXS, Income Tax.",
             bank_addresses("unialerts@uobgroup.com"),
         )
         sent = []
@@ -2718,10 +2730,12 @@ class SampleRowTests(unittest.TestCase):
         self.assertEqual(writer.rows[0].amount, Decimal("27.59"))
         self.assertEqual(writer.rows[0].payment_method, PAYNOW_METHOD)
         self.assertEqual(writer.rows[0].category, "Income tax")
+        self.assertEqual(writer.rows[0].description, "IRAS")
+        self.assertIn("Logged $27.59 at IRAS to Income tax", email_logged_text(writer.rows[0]))
+        self.assertIn("PayNow", email_logged_text(writer.rows[0]))
         self.assertNotIn("could not match one card", " ".join(sent))
         self.assertNotIn("was missing", " ".join(sent))
 
-    @unittest.expectedFailure  # passes once PR #72 html_to_text is merged
     def test_html_only_fast_transfer_skips_own_account(self):
         html = (
             "<html><body><p>We refer to your FAST Interbank Funds Transfer transaction dated 05 Dec. "

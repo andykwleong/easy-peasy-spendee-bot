@@ -18,6 +18,7 @@ from getrichbot.fx import estimate_sgd
 from getrichbot.fx import estimate_sentence
 from getrichbot.fx import read_money
 from getrichbot.models import PAYNOW_METHOD
+from getrichbot.models import is_paynow_method
 from getrichbot.models import ExpenseRow
 from getrichbot.own_accounts import HouseholdAccounts
 from getrichbot.parser import resolve_transaction_date
@@ -150,6 +151,22 @@ _SHOP_LABEL_RE = re.compile(
     re.IGNORECASE,
 )
 _UEN_RE = re.compile(r"\s*\(\s*(?:UEN|MOBILE)\s+ending\s+[^)]*\)", re.IGNORECASE)
+_ACCOUNT_TAIL_RE = re.compile(
+    r"(?:\s+(?:a/c|account)\s+ending\s+\d{4})+\s*$",
+    re.IGNORECASE,
+)
+_PAREN_ENDING_RE = re.compile(
+    r"\(\s*(MOBILE|UEN)\s+ending\s+([^)]+?)\s*\)",
+    re.IGNORECASE,
+)
+_TRANSFER_TO_ACCOUNT_RE = re.compile(
+    r"\bto\s+(.+?)\s+a/c\s+ending\s+(\d{4})\s+from your\s+a/c\b",
+    re.IGNORECASE,
+)
+_PAYMENT_ON_ACCOUNT_RE = re.compile(
+    r"\bto\s+(.+?)\s+on your\s+a/c\b",
+    re.IGNORECASE,
+)
 _EMAIL_RE = re.compile(r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}", re.IGNORECASE)
 _ONLINE_RE = re.compile(
     r"food\s*panda|foodpanda|deliveroo|\bgrab\b|grabfood|booking\.com|\bagoda\b|\bexpedia\b|\bklook\b|"
@@ -363,6 +380,8 @@ def build_expense_row(
     income = decision.category.casefold().startswith("income -")
     if decision.kind == "purchase":
         description = decision.shop or decision.description or ""
+        if not description.strip():
+            description = _blank_payment_title(decision.payment_method)
     else:
         description = decision.description or decision.shop or decision.kind
     shop_label = decision.shop or description
@@ -469,7 +488,13 @@ def _purchase_decision(
 ) -> EmailDecision:
     clause = _first_purchase_clause(body) or _shop_before_date(body)
     if clause is None:
-        shop = _labeled_shop(body) or _shop_after_card(body) or _nets_qr_shop(body) or ""
+        shop = (
+            _labeled_shop(body)
+            or _shop_after_card(body)
+            or _sentence_transfer_shop(body)
+            or _nets_qr_shop(body)
+            or ""
+        )
         expense_date = _mail_date(body, today)
         sentence = None
     else:
@@ -565,7 +590,7 @@ def _purchase_decision(
         payment_method=card.name,
         payment_owner=card.owner,
         payment_channel=channel,
-        description=shop,
+        description=_purchase_description(body, shop, card.name),
         shop_choices=chosen_category.choices,
         reason=reason,
         category_source=chosen_category.source or "none",
@@ -654,7 +679,7 @@ def _bank_account_decision(
         category=chosen_category.category,
         logged_by=logged_by,
         payment_method=PAYNOW_METHOD,
-        description=shop,
+        description=_purchase_description(body, shop, PAYNOW_METHOD),
         shop_choices=chosen_category.choices,
         reason=reason,
         category_source=chosen_category.source or "none",
@@ -1212,6 +1237,16 @@ def _shop_after_card(body: str) -> str | None:
 
 
 def _labeled_shop(body: str) -> str | None:
+    for raw in _shop_label_values(body):
+        shop = _clean_shop(raw)
+        if not shop or is_email_shop(shop):
+            continue
+        return shop
+    return None
+
+
+def _shop_label_values(body: str) -> list[str]:
+    values: list[str] = []
     lines = (body or "").splitlines()
     for index, line in enumerate(lines):
         match = _SHOP_LABEL_RE.match(line.strip())
@@ -1223,17 +1258,93 @@ def _labeled_shop(body: str) -> str | None:
                 if later.strip():
                     raw = later.strip()
                     break
-        shop = _clean_shop(raw)
-        if not shop or is_email_shop(shop):
-            continue
-        return shop
+        if raw:
+            values.append(raw)
+    return values
+
+
+def _sentence_transfer_shop(body: str) -> str | None:
+    """Shop named in a transfer sentence, not on a To: line.
+
+    A funds transfer keeps the destination account in the title. A NETS or
+    PayNow sentence uses the words between "to" and "on your a/c".
+    """
+    text = body or ""
+    transfer = _TRANSFER_TO_ACCOUNT_RE.search(text)
+    if transfer is not None:
+        name = _clean_shop(transfer.group(1))
+        if name:
+            return f"{name} (a/c ending {transfer.group(2)})"
+    payment = _PAYMENT_ON_ACCOUNT_RE.search(text)
+    if payment is not None:
+        return _clean_shop(payment.group(1))
     return None
+
+
+_GIRO_PAYEE_RE = re.compile(r"\binward\s+dr\s*-\s*giro\s*,\s*([^,\n]+)", re.IGNORECASE)
+
+
+def _giro_payee(body: str) -> str | None:
+    """The name after `Inward DR - GIRO,`, such as IRAS. Not the generic PayNow title."""
+    match = _GIRO_PAYEE_RE.search(body or "")
+    if match is None:
+        return None
+    return _clean_shop(match.group(1))
+
+
+def _purchase_description(body: str, shop: str, payment_method: str) -> str:
+    """Title for the row. A real shop wins. An empty shop never stays blank."""
+    if shop:
+        return shop
+    return _giro_payee(body) or _recipient_fallback(body) or _blank_payment_title(payment_method)
+
+
+def _recipient_fallback(body: str) -> str | None:
+    """A To: line that is only a mobile or UEN ending, with no person name."""
+    if _labeled_shop(body) or _sentence_transfer_shop(body):
+        return None
+    found = None
+    for raw in _shop_label_values(body):
+        if _clean_shop(raw):
+            continue
+        ending = _PAREN_ENDING_RE.search(raw)
+        if ending is None:
+            continue
+        phrase = _ending_phrase(ending)
+        if found is not None and found != phrase:
+            return None
+        found = phrase
+    if found:
+        return found
+    endings = list(_PAREN_ENDING_RE.finditer(body or ""))
+    if len(endings) != 1:
+        return None
+    return _ending_phrase(endings[0])
+
+
+def _ending_phrase(match: re.Match[str]) -> str:
+    kind = match.group(1).casefold()
+    code = " ".join(match.group(2).split())
+    if kind == "mobile":
+        return f"PayNow to mobile ending {code}"
+    return f"PayNow to UEN ending {code}"
+
+
+def _blank_payment_title(payment_method: str) -> str:
+    name = " ".join((payment_method or "").split())
+    if is_paynow_method(name):
+        return "PayNow transfer"
+    if not name:
+        return "Bank payment"
+    return f"{name} payment"
 
 
 def _clean_shop(raw: str) -> str | None:
     shop = _UEN_RE.sub("", raw or "")
+    shop = _ACCOUNT_TAIL_RE.sub("", shop)
     shop = " ".join(shop.strip(" -:").split())
-    shop = shop.rstrip(".")
+    if not shop.endswith("LTD."):
+        shop = shop.rstrip(".")
     return shop or None
 
 

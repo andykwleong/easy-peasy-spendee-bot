@@ -730,6 +730,7 @@ class SheetsClient:
         sheet_name: str,
         row_number: int,
         amount: Decimal | None = None,
+        description: str | None = None,
         payment_method: str | None = None,
         payment_owner: str | None = None,
         payment_channel: str | None = None,
@@ -737,6 +738,12 @@ class SheetsClient:
         updates = []
         if amount is not None:
             updates.append({"range": f"{sheet_name}!G{row_number}", "values": [[f"{amount:.2f}"]]})
+        if description is not None:
+            column = card_usage_description_column(
+                self.has_payment_owner_column(sheet_name),
+                self.has_payment_channel_column(sheet_name),
+            )
+            updates.append({"range": f"{sheet_name}!{column}{row_number}", "values": [[description]]})
         if payment_method is not None or payment_owner is not None or payment_channel is not None:
             owner_column, method_column, channel_column = self._card_usage_payment_columns(sheet_name)
             if payment_owner is not None and owner_column is not None:
@@ -905,6 +912,21 @@ class SheetsClient:
                 continue
             return sheet_name, result.get("values", [])
         return None, []
+
+
+def card_usage_description_column(has_owner: bool, has_channel: bool) -> str:
+    """Column letter for the Card Usage description. No column is added or moved.
+
+    Amount is always column G. An owner column, the payment method, and a
+    channel column sit after it when the sheet already has them. The
+    description is the next cell, which is the shop the Transactions list shows.
+    """
+    index = 8
+    if has_owner:
+        index += 1
+    if has_channel:
+        index += 1
+    return _column_letter(index)
 
 
 def expense_message_column(has_owner: bool, has_channel: bool) -> str:

@@ -14,6 +14,7 @@ from getrichbot.row_edits import (
     format_saved_row,
     parse_finished_amount,
     parse_immediate_edit,
+    clean_title,
     plan_edit,
 )
 
@@ -94,6 +95,31 @@ class ParseImmediateEditTests(unittest.TestCase):
             "groceries 63 and 15.20",
         ]:
             self.assertIsNone(parse_immediate_edit(text), text)
+
+    def test_title_trim_keeps_other_fields_unset_and_rejects_empty(self):
+        planned = plan_edit(kind="expense", field="title", value="  SAMPLE PERSON  ")
+        self.assertTrue(planned.ok)
+        self.assertEqual(planned.description, "SAMPLE PERSON")
+        self.assertIsNone(planned.amount)
+        self.assertIsNone(planned.category)
+        self.assertIsNone(planned.transaction_type)
+        self.assertFalse(planned.touch_payment)
+
+        income = plan_edit(kind="income", field="title", value="SAMPLE PERSON")
+        self.assertTrue(income.ok)
+        self.assertEqual(income.description, "SAMPLE PERSON")
+        card_only = plan_edit(kind="card_only", field="title", value="SAMPLE PERSON")
+        self.assertTrue(card_only.ok)
+
+        empty = plan_edit(kind="expense", field="title", value="   ")
+        self.assertFalse(empty.ok)
+        self.assertEqual(clean_title("   ")[0], "")
+        self.assertIn("empty", empty.message.casefold())
+        too_long = plan_edit(kind="fixed", field="title", value="S" * 81)
+        self.assertFalse(too_long.ok)
+        self.assertIn("80", too_long.message)
+        kept = plan_edit(kind="expense", field="title", value="SAMPLE  PERSON")
+        self.assertEqual(kept.description, "SAMPLE  PERSON")
 
     def test_finished_amount_does_not_treat_a_partial_number_as_ready(self):
         self.assertEqual(parse_finished_amount("23.20"), Decimal("23.20"))

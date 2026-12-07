@@ -27,6 +27,7 @@ from getrichbot.dashboard_http import (
     _expense_record_from_row,
     _usage_record_from_row,
 )
+from getrichbot.models import CardUsageRecord
 from getrichbot.models import ExpenseRecord
 
 TOKEN = "test-bot-token"
@@ -145,6 +146,17 @@ class EditableSheets(FakeSheets):
 
     def update_card_usage_record(self, sheet_name, row_number, **kwargs):
         self.writes.append(("card_usage", row_number, kwargs))
+        updated = []
+        for record in self.usage:
+            if record.row_number == row_number:
+                changes = {
+                    key: value
+                    for key, value in kwargs.items()
+                    if value is not None and key in record.__dataclass_fields__
+                }
+                record = replace(record, **changes)
+            updated.append(record)
+        self.usage = updated
 
     def update_monthly_summary(self, sheet_name, rows, timeout_seconds=None):
         self.summary_rows = rows
@@ -1142,6 +1154,194 @@ class DashboardHttpTests(unittest.TestCase):
         self.assertEqual(body["recent"][0]["message_status"], "")
         self.assertEqual(body["agent_eval"]["messages_sent"], 0)
         self.assertNotIn(b"private bot state", payload)
+
+    def test_title_edit_writes_only_the_description_cell(self):
+        sheets = EditableSheets()
+        sheets.records.append(
+            ExpenseRecord(
+                row_number=3,
+                entry_id="bb2002",
+                timestamp="09:00:00",
+                expense_date="2026-09-18",
+                month="2026-09",
+                logged_by="Sam",
+                raw_input="email: ",
+                amount=Decimal("12.40"),
+                category="Groceries",
+                description="email:",
+                input_type="Email",
+                status="Confirmed",
+                transaction_type="Expense",
+                payment_method="PayNow",
+                payment_owner="",
+            )
+        )
+        sheets.usage.append(
+            CardUsageRecord(
+                row_number=2,
+                entry_id="cc3003",
+                timestamp="11:00:00",
+                usage_date="2026-09-19",
+                month="2026-09",
+                logged_by="Sam",
+                raw_input="card only",
+                amount=Decimal("4.00"),
+                payment_method="Sample Mastercard",
+                description="Sample stall",
+                usage_type="Claimable",
+                status="Confirmed",
+                payment_owner="Sam",
+                payment_channel="PayWave",
+            )
+        )
+        app, _sheets = app_for(sheets)
+        headers = {
+            "Content-Type": "application/json",
+            "X-Telegram-Init-Data": sign_webapp(222),
+        }
+
+        status, _, payload = app.handle(
+            "POST",
+            "/api/dashboard/edit",
+            headers,
+            json.dumps({
+                "id": "aa1001",
+                "source": "expense",
+                "field": "title",
+                "value": "  SAMPLE PERSON  ",
+            }).encode(),
+            secure=False,
+        )
+
+        saved = body_json(payload)
+        self.assertEqual(status, 200, saved)
+        self.assertTrue(saved["ok"])
+        self.assertIn("SAMPLE PERSON", saved["message"])
+        shown = next(item for item in saved["recent"] if item["id"] == "aa1001")
+        self.assertEqual(shown["description"], "SAMPLE PERSON")
+        self.assertEqual(shown["amount"], "18.50")
+        self.assertEqual(shown["category"], "Food")
+        self.assertEqual(shown["date"], "2026-09-20")
+        stored = next(row for row in sheets.records if row.entry_id == "aa1001")
+        self.assertEqual(stored.description, "SAMPLE PERSON")
+        self.assertEqual(stored.amount, Decimal("18.50"))
+        self.assertEqual(stored.category, "Food")
+        self.assertEqual(stored.expense_date, "2026-09-20")
+        self.assertEqual(stored.status, "Confirmed")
+        self.assertEqual(stored.raw_input, "sample")
+        self.assertEqual(stored.payment_method, "Sample Visa")
+        expense_write = next(item for item in sheets.writes if item[0] == "expense")
+        self.assertEqual(expense_write[1], 2)
+        self.assertEqual(expense_write[2]["description"], "SAMPLE PERSON")
+        for key in ("amount", "category", "transaction_type", "payment_method", "payment_owner", "payment_channel"):
+            self.assertIsNone(expense_write[2][key])
+        self.assertNotIn("expense_date", expense_write[2])
+        self.assertNotIn("status", expense_write[2])
+        self.assertEqual(sheets.keywords, [])
+        self.assertFalse(hasattr(sheets, "summary_rows"))
+
+        partner, _, partner_body = app.handle(
+            "POST",
+            "/api/dashboard/edit",
+            {"Content-Type": "application/json", "X-Telegram-Init-Data": sign_webapp(111)},
+            json.dumps({
+                "id": "bb2002",
+                "source": "expense",
+                "field": "title",
+                "value": "SAMPLE PERSON",
+            }).encode(),
+            secure=False,
+        )
+        partner_saved = body_json(partner_body)
+        self.assertEqual(partner, 200, partner_saved)
+        partner_row = next(row for row in sheets.records if row.entry_id == "bb2002")
+        self.assertEqual(partner_row.description, "SAMPLE PERSON")
+        self.assertEqual(partner_row.logged_by, "Sam")
+        self.assertEqual(partner_row.amount, Decimal("12.40"))
+        self.assertEqual(partner_row.category, "Groceries")
+        self.assertEqual(partner_row.status, "Confirmed")
+
+        card_status, _, card_body = app.handle(
+            "POST",
+            "/api/dashboard/edit",
+            headers,
+            json.dumps({
+                "id": "cc3003",
+                "source": "card_usage",
+                "field": "title",
+                "value": "SAMPLE STALL",
+            }).encode(),
+            secure=False,
+        )
+        card_saved = body_json(card_body)
+        self.assertEqual(card_status, 200, card_saved)
+        card_write = next(item for item in sheets.writes if item[0] == "card_usage")
+        self.assertEqual(card_write[2]["description"], "SAMPLE STALL")
+        self.assertIsNone(card_write[2]["amount"])
+        self.assertIsNone(card_write[2]["payment_method"])
+        self.assertEqual(sheets.usage[0].description, "SAMPLE STALL")
+        self.assertEqual(sheets.usage[0].amount, Decimal("4.00"))
+        self.assertEqual(sheets.usage[0].status, "Confirmed")
+        self.assertFalse(hasattr(sheets, "summary_rows"))
+        self.assertEqual(sheets.keywords, [])
+
+        script_status, _, script_payload = app.handle("GET", "/dashboard.js", {}, b"", secure=False)
+        script = script_payload.decode()
+        self.assertEqual(script_status, 200)
+        self.assertIn('aria-label", "Title"', script)
+        self.assertIn("input.placeholder = currentTitle ? \"Title\" : titleHint(row)", script)
+        self.assertIn("node.textContent = text", script)
+        self.assertNotIn("innerHTML", script)
+        self.assertIn('maxLength = 80', script)
+
+    def test_empty_title_is_rejected(self):
+        sheets = EditableSheets()
+        app, _sheets = app_for(sheets)
+        headers = {
+            "Content-Type": "application/json",
+            "X-Telegram-Init-Data": sign_webapp(111),
+        }
+
+        status, _, payload = app.handle(
+            "POST",
+            "/api/dashboard/edit",
+            headers,
+            json.dumps({
+                "id": "aa1001",
+                "source": "expense",
+                "field": "title",
+                "value": "   ",
+            }).encode(),
+            secure=False,
+        )
+
+        body = body_json(payload)
+        self.assertEqual(status, 400)
+        self.assertFalse(body["ok"])
+        self.assertIn("empty", body["message"].casefold())
+        self.assertEqual(sheets.writes, [])
+        self.assertEqual(sheets.records[0].description, "Sample cafe")
+        self.assertEqual(sheets.records[0].amount, Decimal("18.50"))
+        self.assertEqual(sheets.records[0].category, "Food")
+        self.assertEqual(sheets.records[0].status, "Confirmed")
+
+        long_status, _, long_payload = app.handle(
+            "POST",
+            "/api/dashboard/edit",
+            headers,
+            json.dumps({
+                "id": "aa1001",
+                "source": "expense",
+                "field": "title",
+                "value": "S" * 81,
+            }).encode(),
+            secure=False,
+        )
+        long_body = body_json(long_payload)
+        self.assertEqual(long_status, 400)
+        self.assertIn("80", long_body["message"])
+        self.assertEqual(sheets.writes, [])
+        self.assertEqual(sheets.records[0].description, "Sample cafe")
 
 
 class _FastChanges(SheetChanges):

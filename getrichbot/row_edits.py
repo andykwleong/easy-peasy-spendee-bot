@@ -371,6 +371,7 @@ def plan_edit(
     current_owner: str = "",
     current_channel: str = "",
     payment_config: PaymentConfig | None = None,
+    allow_fixed_category: bool = False,
 ) -> PlannedEdit:
     if field not in {"title", "category", "amount", "card", "channel"}:
         return PlannedEdit("That change is not available.", error="invalid")
@@ -405,6 +406,11 @@ def plan_edit(
                     payment_channel="",
                     touch_payment=True,
                 )
+            if kind == "expense" and allow_fixed_category:
+                fixed_category = match_category(value, categories_for("fixed"))
+                if fixed_category is not None:
+                    # Stay an expense. Confirm fixed only deletes rows marked Fixed.
+                    return PlannedEdit("Saved.", category=fixed_category, transaction_type="Expense")
             return PlannedEdit("I do not recognize this category. Send: categories", error="invalid")
         choices = categories_for(kind)
         category = match_category(value, choices)

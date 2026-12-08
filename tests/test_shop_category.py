@@ -494,6 +494,28 @@ class ShopCategoryTests(unittest.TestCase):
         self.assertEqual(sheets.deactivated, [])
         self.assertEqual(sheets.upserts, [("Category Keywords", "sample stall", "Home - Alex")])
 
+    def test_a_fixed_category_saves_a_shop_keyword_like_any_other(self):
+        configure_category_config(
+            {
+                **self.original,
+                "variable_categories": ["Food"],
+                "fixed_categories": ["Fixed - Sample"],
+                "category_keywords": {},
+                "priority_keywords": [],
+                "shopping_keywords": [],
+                "shopping_categories": {},
+                "category_aliases": {},
+            }
+        )
+        sheets = _KeywordSheet()
+        row = _row("Sample cafe", "Food")
+        saved = []
+        remember_email_shop_correction(row, "Fixed - Sample", lambda keyword, category: saved.append((keyword, category)))
+        apply_email_shop_correction(sheets, "Category Keywords", row, "Fixed - Sample", (row,))
+        self.assertEqual(saved, [("sample cafe", "Fixed - Sample")])
+        self.assertEqual(sheets.upserts, [("Category Keywords", "sample cafe", "Fixed - Sample")])
+        self.assertEqual(sheets.deactivated, [])
+
     def test_only_the_submitter_can_choose_and_the_tap_does_not_pin_the_shop(self):
         record = _row("Sample Stall", "", logged_by="Alex", entry_id="abc123")
         choices = ("Shopping - Alex", "Home - Alex", "Baby bills - Alex")

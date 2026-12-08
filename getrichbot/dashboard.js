@@ -46,6 +46,10 @@ const state = {
   pickedYear: "",
   openCardKey: "",
   openMonthKey: "",
+  monthReturnKey: "",
+  monthReturnId: "",
+  monthNotice: "",
+  monthJump: 0,
   expenseText: "",
   expenseReplies: [],
   expenseBusy: false,
@@ -189,6 +193,10 @@ async function loginWithWidget(user) {
   state.pickedYear = "";
   state.openCardKey = "";
   state.openMonthKey = "";
+  state.monthReturnKey = "";
+  state.monthReturnId = "";
+  state.monthNotice = "";
+  state.monthJump += 1;
   state.editingId = "";
   state.pendingDelete = null;
   state.deleteError = "";
@@ -219,6 +227,10 @@ async function logout() {
   state.pickedYear = "";
   state.openCardKey = "";
   state.openMonthKey = "";
+  state.monthReturnKey = "";
+  state.monthReturnId = "";
+  state.monthNotice = "";
+  state.monthJump += 1;
   state.cycle = 0;
   state.view = "recent";
   state.expenseText = "";
@@ -377,6 +389,10 @@ function renderTop() {
     button.addEventListener("click", () => {
       if (id !== "cards") state.openCardKey = "";
       if (id !== "month") state.openMonthKey = "";
+      state.monthJump += 1;
+      state.monthReturnKey = "";
+      state.monthReturnId = "";
+      state.monthNotice = "";
       state.view = id;
       render();
     });
@@ -728,6 +744,7 @@ function recentRowMatches(row, query) {
 function renderTransaction(row) {
   const pending = expenseCategoryIsBlank(row);
   const article = el("article", pending ? "tx needs-category" : "tx");
+  if (row.id) article.id = "tx-" + row.id;
   const line = el("div", "tx-line");
   const shop = el("div", "tx-shop");
   shop.append(el("div", "merchant", row.description || "No description"));
@@ -940,6 +957,8 @@ async function confirmDelete() {
 
 function renderEditor(row) {
   const box = el("div", "edit-box");
+  const back = backToMonthButton(row);
+  if (back) box.append(back);
   const fields = fieldsFor(row);
   if (fields.indexOf("title") !== -1) box.append(editTitle(row));
   if (row.kind === "card_only") {
@@ -981,6 +1000,20 @@ function categoryEditor(row) {
   return editField("Category", wrap);
 }
 
+function backToMonthButton(row) {
+  if (!state.monthReturnKey || state.editingId !== row.id || state.monthReturnId !== row.id) return null;
+  const back = el("button", "text-btn", "Back to Month");
+  back.type = "button";
+  back.addEventListener("click", () => {
+    state.view = "month";
+    state.openMonthKey = state.monthReturnKey;
+    state.editingId = "";
+    state.savedNote = "";
+    render();
+  });
+  return back;
+}
+
 function claimButton(row, label, direction) {
   const saving = state.saving;
   if (saving && saving.id === row.id && saving.field === "claim") return deleteSpinner();
@@ -1018,8 +1051,17 @@ function categoryChoices(row) {
   const choices = state.payload.edit_choices || {};
   if (row.kind === "fixed") return choices.fixed_categories || [];
   if (row.kind === "income" || row.kind === "expense") {
-    if (choices.category_picker && choices.category_picker.length) return choices.category_picker;
-    return (choices.expense_categories || []).concat(choices.income_categories || []);
+    const base = choices.category_picker && choices.category_picker.length
+      ? choices.category_picker.slice()
+      : (choices.expense_categories || []).concat(choices.income_categories || []);
+    if (row.kind !== "expense") return base;
+    const seen = {};
+    base.forEach((name) => {
+      seen[String(name).toLowerCase()] = true;
+    });
+    const fixed = (choices.fixed_categories || []).filter((name) => !seen[String(name).toLowerCase()]);
+    if (!fixed.length) return base;
+    return base.concat([{ group: "Fixed", items: fixed }]);
   }
   return choices.expense_categories || [];
 }
@@ -1119,23 +1161,49 @@ function editSelect(label, choices, current, onPick) {
   return editField(label, buildSelect(label, choices, current, onPick));
 }
 
+function choiceItem(choice) {
+  return typeof choice === "string" ? { value: choice, label: choice } : choice;
+}
+
+function appendOptions(parent, items, current) {
+  items.forEach((item) => {
+    const option = document.createElement("option");
+    option.value = item.value;
+    option.textContent = item.label;
+    if (item.value === current) option.selected = true;
+    parent.append(option);
+  });
+}
+
 function buildSelect(label, choices, current, onPick) {
   const select = document.createElement("select");
   select.setAttribute("aria-label", label);
-  const items = choices.map((choice) => (typeof choice === "string" ? { value: choice, label: choice } : choice));
-  if (!items.some((item) => item.value === current)) {
+  const items = [];
+  const groups = [];
+  choices.forEach((choice) => {
+    if (choice && typeof choice === "object" && Object.prototype.hasOwnProperty.call(choice, "group")) {
+      groups.push(choice);
+      return;
+    }
+    items.push(choiceItem(choice));
+  });
+  const values = items.map((item) => item.value);
+  groups.forEach((group) => {
+    (group.items || []).forEach((item) => values.push(choiceItem(item).value));
+  });
+  if (!values.some((value) => value === current)) {
     const blank = document.createElement("option");
     blank.value = "";
     blank.textContent = "Choose";
     blank.selected = true;
     select.append(blank);
   }
-  items.forEach((item) => {
-    const option = document.createElement("option");
-    option.value = item.value;
-    option.textContent = item.label;
-    if (item.value === current) option.selected = true;
-    select.append(option);
+  appendOptions(select, items, current);
+  groups.forEach((group) => {
+    const optgroup = document.createElement("optgroup");
+    optgroup.label = group.group;
+    appendOptions(optgroup, (group.items || []).map(choiceItem), current);
+    select.append(optgroup);
   });
   select.addEventListener("change", () => {
     if (select.value) onPick(select.value);
@@ -1374,6 +1442,7 @@ function renderMonth() {
   const head = el("div", "page-head");
   head.append(el("h2", "", "Monthly summary"));
   section.append(head);
+  if (state.monthNotice) section.append(el("p", "banner", state.monthNotice));
   const months = state.payload.months;
   const panel = el("div", "panel scroll");
   panel.append(el("h3", "", "From the raw rows"));
@@ -1437,6 +1506,7 @@ function monthOpenKey(name, key, month) {
 function toggleMonth(name, key, month) {
   const id = monthOpenKey(name, key, month);
   state.openMonthKey = state.openMonthKey === id ? "" : id;
+  state.monthNotice = "";
   render();
 }
 
@@ -1470,11 +1540,17 @@ function renderMonthTransactions(item, month) {
     return list;
   }
   rows.forEach((entry) => {
-    const line = el("div", "card-tx-row");
+    const line = el("button", "card-tx-row month-tx");
+    line.type = "button";
+    const shopName = entry.shop || "No description";
+    line.setAttribute("aria-label", shopName + ", " + monthDateLine(entry) + ", " + money(entry.amount));
     const shop = el("div", "card-tx-shop");
-    shop.append(el("div", "merchant", entry.shop || "No description"));
+    shop.append(el("div", "merchant", shopName));
     shop.append(el("div", "tx-date", monthDateLine(entry)));
     line.append(shop, el("div", "amount", money(entry.amount)));
+    line.addEventListener("click", () => {
+      openMonthTransaction(entry, month);
+    });
     list.append(line);
   });
   return list;
@@ -1485,6 +1561,71 @@ function monthDateLine(entry) {
   const card = String((entry && entry.payment_method) || "").trim();
   if (!card) return when;
   return when + " · " + card;
+}
+
+function monthTapRow(recent, entryId) {
+  const rows = Array.isArray(recent) ? recent : [];
+  return rows.find((row) => row && row.id === entryId) || null;
+}
+
+async function openMonthTransaction(entry, month) {
+  const jump = ++state.monthJump;
+  const entryId = entry && entry.id ? String(entry.id) : "";
+  const returnKey = state.openMonthKey;
+  if (!entryId) {
+    state.view = "month";
+    state.openMonthKey = returnKey;
+    state.editingId = "";
+    state.monthNotice = "That transaction was deleted or changed.";
+    render();
+    return;
+  }
+  state.monthNotice = "";
+  state.recentQuery = "";
+  const when = String((entry && entry.date) || (month && month.start) || "");
+  const match = /^(\d{4})-(\d{2})/.exec(when);
+  if (match) {
+    state.pickedYear = match[1];
+    state.pickedMonth = match[2];
+  }
+  const needsLoad = state.scope !== "both" || state.missingCategory;
+  state.scope = "both";
+  state.missingCategory = false;
+  if (needsLoad) {
+    const ok = await loadDashboard();
+    if (jump !== state.monthJump) return;
+    if (!ok || !state.payload) {
+      state.view = "month";
+      state.openMonthKey = returnKey;
+      state.editingId = "";
+      state.monthNotice = "That transaction was deleted or changed.";
+      render();
+      return;
+    }
+  }
+  if (jump !== state.monthJump) return;
+  const recent = state.payload && state.payload.recent ? state.payload.recent : [];
+  const row = monthTapRow(recent, entryId);
+  if (!row) {
+    state.view = "month";
+    state.openMonthKey = returnKey;
+    state.editingId = "";
+    state.monthReturnKey = "";
+    state.monthReturnId = "";
+    state.monthNotice = "That transaction was deleted or changed.";
+    render();
+    return;
+  }
+  state.view = "recent";
+  state.openMonthKey = returnKey;
+  state.monthReturnKey = returnKey;
+  state.monthReturnId = row.id;
+  state.editingId = row.id;
+  state.savedNote = "";
+  state.monthNotice = "";
+  render();
+  const card = document.getElementById("tx-" + row.id);
+  if (card && card.scrollIntoView) card.scrollIntoView({ block: "center" });
 }
 
 function totalRow(name, months, key, kind) {

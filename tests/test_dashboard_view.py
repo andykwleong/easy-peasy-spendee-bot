@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
 import unittest
 from datetime import date
 from decimal import Decimal
@@ -204,8 +206,8 @@ class DashboardViewTests(unittest.TestCase):
                     "category": "Income - Sample Pay",
                     "amount": "140.00",
                     "transactions": [
-                        {"shop": "Sample other pay", "date": "2026-09-20", "amount": "40.00", "payment_method": ""},
-                        {"shop": "Sample pay", "date": "2026-09-20", "amount": "100.00", "payment_method": ""},
+                        {"id": "aa1006", "shop": "Sample other pay", "date": "2026-09-20", "amount": "40.00", "payment_method": ""},
+                        {"id": "aa1005", "shop": "Sample pay", "date": "2026-09-20", "amount": "100.00", "payment_method": ""},
                     ],
                 }
             ],
@@ -968,19 +970,21 @@ class DashboardViewTests(unittest.TestCase):
         december = next(month for month in payload["months"] if month["label"] == "December 2026")
         food = next(item for item in december["expenses"] if item["category"] == "Food")
         self.assertEqual(
-            [(row["shop"], row["date"], row["payment_method"], row["amount"]) for row in food["transactions"]],
+            [(row["id"], row["shop"], row["date"], row["payment_method"], row["amount"]) for row in food["transactions"]],
             [
-                ("Sample Noodles", "2026-12-03", "Sample Plus", "24.00"),
-                ("Sample Cafe", "2026-12-02", "Sample Visa", "42.50"),
-                ("Sample Bakery", "2026-12-01", "", "20.20"),
+                ("food2", "Sample Noodles", "2026-12-03", "Sample Plus", "24.00"),
+                ("food1", "Sample Cafe", "2026-12-02", "Sample Visa", "42.50"),
+                ("food3", "Sample Bakery", "2026-12-01", "", "20.20"),
             ],
         )
+        self.assertEqual(set(food["transactions"][0]), {"id", "shop", "date", "amount", "payment_method"})
         self.assertEqual(sum(Decimal(row["amount"]) for row in food["transactions"]), Decimal(food["amount"]))
         self.assertEqual(food["amount"], "86.70")
         self.assertNotIn("Card only shop", [row["shop"] for row in food["transactions"]])
         self.assertNotIn("Old food", [row["shop"] for row in food["transactions"]])
         income = next(item for item in december["income"] if item["category"] == "Income - Sample Pay")
         self.assertEqual(income["transactions"][0]["shop"], "Sample Pay")
+        self.assertEqual(income["transactions"][0]["id"], "pay1")
         self.assertEqual(income["transactions"][0]["payment_method"], "")
         self.assertEqual(sum(Decimal(row["amount"]) for row in income["transactions"]), Decimal(income["amount"]))
         visa = next(card for card in payload["cards"]["capped"] if card["name"] == "Sample Visa")
@@ -1010,6 +1014,71 @@ class DashboardViewTests(unittest.TestCase):
         opened = script.split("function renderMonthTransactions", 1)[1].split("function monthDateLine", 1)[0]
         self.assertNotIn("fetch(", opened)
         self.assertNotIn("loadDashboard", opened)
+        self.assertIn("month-tx", opened)
+        self.assertIn("openMonthTransaction", opened)
+
+
+def test_month_tap_keeps_a_claim_and_stays_when_the_row_is_gone():
+    usage = [
+        card_usage(
+            "food1",
+            "42.50",
+            "Sample Visa",
+            usage_date="2026-12-02",
+            description="Sample Cafe",
+        )
+    ]
+    payload = build_dashboard_payload(
+        viewer_label="Alex",
+        scope="both",
+        records=[],
+        card_usage=usage,
+        payment_config=payment_config(),
+        today=date(2026, 12, 4),
+        household_labels=("Alex", "Sam"),
+    )
+    claimed = next(item for item in payload["recent"] if item["id"] == "food1")
+    listed = [
+        row["id"]
+        for month in payload["months"]
+        for group in ("expenses", "income")
+        for item in month[group]
+        for row in item["transactions"]
+    ]
+    assert claimed["kind"] == "card_only"
+    assert claimed["source"] == "card_usage"
+    assert "food1" not in listed
+
+
+class MonthTapScriptTests(unittest.TestCase):
+    def test_deleted_month_row_stays_on_month_and_a_claim_uses_the_same_id(self):
+        script = Path(__file__).resolve().parents[1].joinpath("getrichbot", "dashboard.js").read_text(encoding="utf-8")
+        start = script.index("function monthTapRow")
+        fn = script[start:script.index("\nfunction ", start)]
+        opened = script.split("function openMonthTransaction", 1)[1].split("\nfunction ", 1)[0]
+        self.assertIn('state.monthNotice = "That transaction was deleted or changed."', opened)
+        self.assertIn('state.view = "month"', opened)
+        self.assertIn("state.editingId = row.id", opened)
+        self.assertNotIn('kind === "expense"', opened)
+        self.assertIn("scrollIntoView", opened)
+        self.assertIn('state.scope = "both"', opened)
+        self.assertIn('state.recentQuery = ""', opened)
+        self.assertIn("state.missingCategory = false", opened)
+        self.assertIn("jump !== state.monthJump", opened)
+        self.assertIn('", " + monthDateLine(entry) + ", " + money(entry.amount)', script)
+        node = shutil.which("node")
+        if node is None:
+            self.assertIn("row.id === entryId", fn)
+        else:
+            program = fn + """
+            const recent = [{id: "aa1001", kind: "card_only"}, {id: "bb2002", kind: "expense"}];
+            const claim = monthTapRow(recent, "aa1001");
+            if (!claim || claim.kind !== "card_only") throw new Error("claim");
+            if (monthTapRow(recent, "gone") !== null) throw new Error("deleted");
+            if (monthTapRow(null, "aa1001") !== null) throw new Error("empty");
+            """
+            subprocess.run([node, "-e", program], check=True, capture_output=True, text=True)
+        test_month_tap_keeps_a_claim_and_stays_when_the_row_is_gone()
 
 
 if __name__ == "__main__":

@@ -303,6 +303,7 @@ def _category_amount(
         "amount": _money(total),
         "transactions": [
             {
+                "id": record.entry_id,
                 "shop": record.description or record.raw_input,
                 "date": record.expense_date,
                 "amount": _money(record.amount),

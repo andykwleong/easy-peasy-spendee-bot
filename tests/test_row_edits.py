@@ -1,5 +1,6 @@
 import unittest
 from decimal import Decimal
+from pathlib import Path
 
 from getrichbot.bot import FinanceBot
 from getrichbot.cards import parse_payment_config
@@ -254,6 +255,26 @@ class PlanEditTests(unittest.TestCase):
             self.assertEqual(to_income.payment_owner, "")
             self.assertEqual(to_income.payment_channel, "")
             self.assertTrue(to_income.touch_payment)
+
+            refused = plan_edit(kind="expense", field="category", value="Rent or mortgage")
+            self.assertEqual(refused.error, "invalid")
+            self.assertIsNone(refused.category)
+
+            accepted = plan_edit(
+                kind="expense",
+                field="category",
+                value="Rent or mortgage",
+                allow_fixed_category=True,
+            )
+            self.assertTrue(accepted.ok)
+            self.assertEqual(accepted.category, "Rent or mortgage")
+            self.assertEqual(accepted.transaction_type, "Expense")
+            self.assertFalse(accepted.touch_payment)
+
+            still_fixed = plan_edit(kind="fixed", field="category", value="Rent or mortgage")
+            self.assertEqual(still_fixed.transaction_type, "Fixed")
+            bot = Path(__file__).resolve().parents[1].joinpath("getrichbot", "bot.py").read_text(encoding="utf-8")
+            self.assertNotIn("allow_fixed_category", bot)
         finally:
             configure_category_config(original)
 

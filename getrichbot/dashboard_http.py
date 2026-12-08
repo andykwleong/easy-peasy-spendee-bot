@@ -492,6 +492,7 @@ class DashboardApp:
                 current_owner=current_owner,
                 current_channel=current_channel,
                 payment_config=payment_config,
+                allow_fixed_category=kind == "expense",
             )
             if not planned.ok:
                 return 400, {"ok": False, "error": planned.error, "message": planned.message}
@@ -523,6 +524,7 @@ class DashboardApp:
                         planned.category,
                         records,
                     )
+                if planned.category is not None:
                     remember_category_choice(self.context.sheets, record.entry_id, planned.category)
                 if not title_only:
                     try:

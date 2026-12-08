@@ -59,5 +59,6 @@ Preconditions:
 - The row's delete control is named `Delete Sample cafe`, not `Delete`. `Delete` is the confirm button inside the dialog.
 - Sample Visa has no channel other than All, so Fix tagging does not show a channel chooser. Do not invent one.
 - Choosing a category saves immediately. The open row's Save label closes the panel, and it saves an amount or a title only when that value changed. A blank title stays unsaved and the panel stays open. X closes without saving. After this recipe, Month shows Groceries instead of Food until a fresh launch.
+- An expense category control also has a Fixed group. On this server those names are `Rent or mortgage`, `Loan repayment`, and `Subscriptions`. Picking one saves immediately and keeps the row an expense. This recipe does not pick a fixed category, so Sample cafe stays on the path above.
 - A save line by itself is not proof. `sheet.json` has to show `Groceries` as well.
 - Pressing the verification against the Railway URL, or starting the bot, invalidates the run.

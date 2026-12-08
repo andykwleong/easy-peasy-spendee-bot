@@ -853,19 +853,7 @@ class SheetsClient:
             if sheet_id is None:
                 raise RuntimeError(f"Could not create sheet tab: {sheet_name}")
             return sheet_id
-        self._service().spreadsheets().batchUpdate(
-            spreadsheetId=self.sheet_id,
-            body={
-                "requests": [
-                    {
-                        "updateSheetProperties": {
-                            "properties": {"sheetId": sheet_id, "hidden": True},
-                            "fields": "hidden",
-                        }
-                    }
-                ]
-            },
-        ).execute()
+        # The tab already exists. Do not hide it again on every Eval Log write.
         return sheet_id
 
     def _sheet_id(self, sheet_name: str) -> int | None:

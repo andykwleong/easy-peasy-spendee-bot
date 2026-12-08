@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import queue
@@ -93,6 +94,11 @@ _BACKLOG_TEXT = (
     "There is mail I have not logged. "
     "Reply log email backlog to log it, or skip email backlog to leave it."
 )
+# One background thread handles taps. A failed tap is tried 4 times: the first
+# try, then again after 2 seconds, 4 seconds, and 8 seconds. The thread waits
+# until a tap arrives. It is not a repeating timer.
+PUSH_RETRY_WAITS_SECONDS = (2.0, 4.0, 8.0)
+_PROCESSING_PREFIX = "processing:"
 
 
 @dataclass(frozen=True)
@@ -167,6 +173,10 @@ class PushNote:
 
 class GmailReadingStopped(Exception):
     """Raised after Google rejects the Gmail sign-in. The message is safe to show."""
+
+
+class _HistoryNotReady(Exception):
+    """A tap arrived before the mailbox bookmark was saved. The worker tries again."""
 
 
 class _GmailReads:
@@ -252,6 +262,17 @@ class EmailService:
         self._diagnosis_worker_guard = threading.Lock()
         self._approve_guard = threading.Lock()
         self._approve_locks: dict[str, threading.Lock] = {}
+        # Taps are answered before this work runs. One daemon thread, started
+        # on the first accepted tap, waits until a tap arrives and then runs
+        # one at a time. Restarting the bot drops a tap that had not finished.
+        # The next tap, or startup catch-up, reads from the saved bookmark.
+        self.push_retry_waits = PUSH_RETRY_WAITS_SECONDS
+        self.push_retry_sleep = time.sleep
+        self._push_cv = threading.Condition()
+        self._push_needed = False
+        self._push_busy = False
+        self._push_started = False
+        self._push_worker: threading.Thread | None = None
 
     def bind_notifier(self, loop, send) -> None:
         def notify(text: str) -> None:
@@ -438,7 +459,7 @@ class EmailService:
                 messages.append(_BACKLOG_TEXT)
             return messages
         try:
-            message_ids, history_id = self.mailbox.added_since(self.state.get(HISTORY_KEY))
+            caught_up = self._take_new_mail()
         except HistoryExpired:
             return self._recover_expired_history()
         except GmailReadingStopped:
@@ -448,12 +469,8 @@ class EmailService:
             LOGGER.exception("Gmail catch-up failed. Telegram still runs.")
             self._renew_quietly()
             return self._pending_channel_reminders()
-        self.state.set(HISTORY_KEY, history_id)
         messages = self._pending_channel_reminders()
-        fresh = [message_id for message_id in message_ids if not self._done(message_id)]
-        if fresh:
-            self._hold(fresh)
-            messages.append(_BACKLOG_TEXT)
+        messages.extend(caught_up)
         self._renew_quietly()
         return messages
 
@@ -640,31 +657,100 @@ class EmailService:
         note = decode_pubsub_notification(body)
         if note is None:
             return 400, {"ok": False}
-        self._tap_stage.where = "before"
-        try:
-            if self._push_must_wait():
-                return 503, {"ok": False}
-            self.process_notification(note.history_id)
-        except GmailReadingStopped:
-            LOGGER.error(GMAIL_STOPPED_TEXT)
-            return 500, {"ok": False}
-        except Exception as exc:
-            where = getattr(self._tap_stage, "where", "before")
-            self._tell_tap_failure(_tap_failure_text(exc, where))
-            LOGGER.exception("Gmail notification could not be handled")
-            return 500, {"ok": False}
-        self._forget_tap_failures()
+        # The signature is good. Answer before any mailbox or sheet work.
+        # The tap's history id is not the list to read. The saved bookmark is.
+        del note
+        self._enqueue_push()
         return 200, {"ok": True}
 
-    def _push_must_wait(self) -> bool:
-        """A live tap with no mailbox bookmark must not be answered as success.
+    def wait_for_pushes(self, timeout: float = 5.0) -> bool:
+        """Block until the background tap worker has nothing left to do."""
+        deadline = time.monotonic() + timeout
+        with self._push_cv:
+            while self._push_needed or self._push_busy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._push_cv.wait(remaining)
+            return True
 
-        Google retries a failure. Success is returned only after the mail can be handled.
-        """
-        with self._lock:
-            if not self.config.active or self._paused():
-                return False
-            return not bool(self.state.get(HISTORY_KEY))
+    def _enqueue_push(self) -> None:
+        with self._push_cv:
+            self._push_needed = True
+            LOGGER.info("Gmail push accepted. Work continues on the gmail-push thread.")
+            if not self._push_started:
+                self._push_started = True
+                self._push_worker = threading.Thread(
+                    target=self._push_loop,
+                    name="gmail-push",
+                    daemon=True,
+                )
+                self._push_worker.start()
+            else:
+                self._push_cv.notify_all()
+
+    def _push_loop(self) -> None:
+        while True:
+            with self._push_cv:
+                while not self._push_needed:
+                    self._push_busy = False
+                    self._push_cv.notify_all()
+                    self._push_cv.wait()
+                self._push_needed = False
+                self._push_busy = True
+            try:
+                self._run_push_attempts()
+            except Exception:
+                LOGGER.exception("Gmail push worker hit an unexpected error.")
+            finally:
+                with self._push_cv:
+                    self._push_busy = False
+                    self._push_cv.notify_all()
+
+    def _run_push_attempts(self) -> None:
+        waits = tuple(self.push_retry_waits)
+        attempts = len(waits) + 1
+        for attempt in range(1, attempts + 1):
+            self._tap_stage.where = "before"
+            try:
+                self.process_notification("push")
+            except _HistoryNotReady:
+                self._retry_push(attempt, attempts, waits, "the history bookmark is not ready")
+                continue
+            except GmailReadingStopped:
+                LOGGER.error(GMAIL_STOPPED_TEXT)
+                self._retry_push(attempt, attempts, waits, "Gmail sign-in was rejected")
+                continue
+            except Exception as exc:
+                where = getattr(self._tap_stage, "where", "before")
+                self._tell_tap_failure(_tap_failure_text(exc, where))
+                LOGGER.exception(
+                    "Gmail push work failed on attempt %s of %s.",
+                    attempt,
+                    attempts,
+                )
+                self._retry_push(attempt, attempts, waits, "the tap failed")
+                continue
+            self._forget_tap_failures()
+            return
+
+    def _retry_push(self, attempt: int, attempts: int, waits: tuple[float, ...], why: str) -> None:
+        if attempt >= attempts:
+            LOGGER.error(
+                "Gmail push work stopped after %s attempts (%s). The history bookmark was not moved.",
+                attempts,
+                why,
+            )
+            return
+        delay = waits[attempt - 1]
+        LOGGER.info(
+            "Gmail push work will try again in %s seconds (attempt %s of %s, %s).",
+            delay,
+            attempt,
+            attempts,
+            why,
+        )
+        self.push_retry_sleep(delay)
 
     def process_notification(self, pushed_history_id: str) -> None:
         with self._lock:
@@ -672,49 +758,64 @@ class EmailService:
 
     def _process_notification(self, _pushed_history_id: str) -> None:
         # The tap carries a history id, not the mail. Listing starts from the id stored earlier.
-        if not self.config.active:
-            return
-        if self._paused():
-            return
+        for text in self._take_new_mail():
+            self._tell(text)
+
+    def _take_new_mail(self) -> list[str]:
+        """Log mail since the saved bookmark. The bookmark moves only after that succeeds.
+
+        Caller holds ``_lock``. A backlog pile still parks new ids instead of logging them.
+        """
+        if not self.config.active or self._paused():
+            return []
         stored = self.state.get(HISTORY_KEY)
         if not stored:
-            return
+            raise _HistoryNotReady()
         message_ids, history_id = self.mailbox.added_since(stored)
         fresh = [message_id for message_id in message_ids if not self._done(message_id)]
         if self._backlog_ids():
             extra = [message_id for message_id in fresh if message_id not in self._backlog_ids()]
+            texts: list[str] = []
             if extra:
                 self._hold(extra)
-                self._tell("More mail arrived while a pile is waiting. I have not logged it.")
+                texts.append("More mail arrived while a pile is waiting. I have not logged it.")
             if history_id:
                 self.state.set(HISTORY_KEY, history_id)
-            return
+            return texts
+        texts = []
         for message_id in fresh:
             self._tap_stage.where = "message"
-            texts = self._consume(message_id)
+            texts.extend(self._consume(message_id))
             self._tap_stage.where = "after"
-            for text in texts:
-                self._tell(text)
         if history_id:
             self.state.set(HISTORY_KEY, history_id)
+        return texts
 
     def _consume(self, message_id: str) -> list[str]:
         if self._done(message_id):
             return []
+        started = time.perf_counter()
         try:
             fetched = self.mailbox.fetch(message_id)
         except Exception as exc:
+            _log_mail_step(message_id, "fetch", started)
             if not _is_not_found(exc):
                 raise
             self.state.set(_message_key(message_id), "skipped")
             LOGGER.info("Gmail message %s is no longer in the mailbox, so it was skipped.", message_id)
             self._record_eval(message_id, "", "", result="fail", reason=REASON_NOT_FOUND)
             return []
+        started = _log_mail_step(message_id, "fetch", started)
         subject, body, addresses = fetched[0], fetched[1], tuple(fetched[2])
         sender = fetched[3] if len(fetched) > 3 else ""
         if not sender and addresses:
             sender = str(addresses[0])
-        decision = self._decide(subject, body, addresses)
+        try:
+            decision = self._decide(subject, body, addresses)
+        except Exception:
+            _log_mail_step(message_id, "decide", started)
+            raise
+        _log_mail_step(message_id, "decide", started)
         if decision.action == "skip":
             self.state.set(_message_key(message_id), skip_marker(decision.reason))
             return []
@@ -839,9 +940,33 @@ class EmailService:
                 "I have not logged this. The sheet has no category named exactly "
                 "Income - misc, and I will not invent one."
             )
-        row = build_expense_row(decision, chat_id=self.config.chat_id, now=self._now())
-        outcome = self.writer(row)
+        entry_id = self._reserved_entry_id(message_id)
+        # Remember the entry id before the sheet append. A retry that finds this
+        # id already on Raw Expenses does not append again.
+        self.state.set(_message_key(message_id), f"{_PROCESSING_PREFIX}{entry_id}")
+        exists, readable = self._entry_state(entry_id)
+        if not readable:
+            raise RuntimeError("Could not read expenses before logging this mail.")
+        row = build_expense_row(
+            decision,
+            chat_id=self.config.chat_id,
+            now=self._now(),
+            entry_id=entry_id,
+        )
+        if exists:
+            self.state.set(_message_key(message_id), "logged")
+            self._store_shop_choices(row, decision)
+            return email_logged_text(row)
+        started = time.perf_counter()
+        try:
+            outcome = self.writer(row)
+        except Exception:
+            _log_mail_step(message_id, "append", started)
+            raise
+        started = _log_mail_step(message_id, "append", started)
         self.state.set(_message_key(message_id), "logged" if outcome.logged else "asked")
+        _log_mail_step(message_id, "mark", started)
+        started = time.perf_counter()
         text = outcome.text
         if outcome.logged and decision.shop_choices:
             text = mixed_shop_notice(text)
@@ -869,7 +994,24 @@ class EmailService:
             body=body,
             addresses=addresses,
         )
+        _log_mail_step(message_id, "eval", started)
         return text
+
+    def _reserved_entry_id(self, message_id: str) -> str:
+        current = self.state.get(_message_key(message_id)) or ""
+        if current.startswith(_PROCESSING_PREFIX):
+            saved = current[len(_PROCESSING_PREFIX) :]
+            if _is_entry_id(saved):
+                return saved
+        return entry_id_for_gmail_message(message_id)
+
+    def _store_shop_choices(self, row: ExpenseRow, decision: EmailDecision) -> None:
+        if not decision.shop_choices:
+            return
+        try:
+            self.state.set(shop_choice_state_key(row.entry_id), json.dumps(list(decision.shop_choices)))
+        except Exception:
+            LOGGER.exception("Could not store the shop category buttons. The purchase is still logged.")
 
     def _record_eval(
         self,
@@ -1729,6 +1871,29 @@ def _handled_marker(value: str) -> bool:
 
 def _message_key(message_id: str) -> str:
     return f"gmail_message_id:{message_id}"
+
+
+def entry_id_for_gmail_message(message_id: str) -> str:
+    """Stable 6-character entry id for one Gmail message.
+
+    Raw Expenses already has an entry id column, so the message id is not
+    stored in a new column. The id is the first 6 hex characters of
+    sha256("gmail:" + message id). Bot State is set to processing:<id>
+    before the append. A retry looks for that id and does not append again.
+    The mail body and card digits are not part of the id.
+    """
+    digest = hashlib.sha256(f"gmail:{message_id}".encode("utf-8")).hexdigest()
+    return digest[:6]
+
+
+def _is_entry_id(value: str) -> bool:
+    return len(value) == 6 and all(char in "0123456789abcdef" for char in value)
+
+
+def _log_mail_step(message_id: str, step: str, started: float) -> float:
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+    LOGGER.info("Gmail mail %s step=%s ms=%s", message_id, step, elapsed_ms)
+    return time.perf_counter()
 
 
 def _valid_id(message_id: str) -> bool:

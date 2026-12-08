@@ -4,6 +4,8 @@ import base64
 import html
 import logging
 import re
+import threading
+import time
 from dataclasses import dataclass
 
 from google.auth.transport import requests as google_requests
@@ -14,6 +16,11 @@ from googleapiclient.discovery import build
 from getrichbot.email_mail import addresses_in_text
 
 LOGGER = logging.getLogger(__name__)
+# Google's cert endpoint usually sends Cache-Control max-age. When it does not,
+# keep the certs for one hour. Never keep them longer than a day.
+_CERT_CACHE_FALLBACK_SECONDS = 60 * 60
+_CERT_CACHE_MAX_SECONDS = 24 * 60 * 60
+_MAX_AGE_RE = re.compile(r"(?:^|,\s*)max-age=(\d+)")
 _HTML_HEAD_RE = re.compile(r"(?is)<head\b[^>]*>.*?</head>")
 _HTML_STYLE_RE = re.compile(r"(?is)<style\b[^>]*>.*?</style>")
 _HTML_SCRIPT_RE = re.compile(r"(?is)<script\b[^>]*>.*?</script>")
@@ -206,9 +213,95 @@ def parse_gmail_message(message: dict) -> FetchedMail:
     )
 
 
+class _CertCache:
+    """Remembers one Google cert response per URL until its TTL passes.
+
+    The cache lives for the process. Restarting the bot clears it. There is
+    no timer. A later verify reads the saved response instead of downloading
+    the certs again.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._saved: dict[str, tuple[float, object]] = {}
+
+    def get(self, url: str):
+        now = time.monotonic()
+        with self._lock:
+            saved = self._saved.get(url)
+            if saved is None or saved[0] <= now:
+                return None
+            return saved[1]
+
+    def store(self, url: str, response, ttl_seconds: int) -> None:
+        if ttl_seconds <= 0:
+            return
+        expires = time.monotonic() + ttl_seconds
+        with self._lock:
+            self._saved[url] = (expires, response)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._saved.clear()
+
+
+class _CachingCertRequest:
+    """Wraps Google's HTTP request so public cert downloads are reused."""
+
+    def __init__(self, request, cache: _CertCache):
+        self._request = request
+        self._cache = cache
+
+    def __call__(self, url, method="GET", body=None, headers=None, timeout=None, **kwargs):
+        if str(method).upper() == "GET":
+            cached = self._cache.get(url)
+            if cached is not None:
+                return cached
+        # Leave timeout unset so Google's request keeps its own default.
+        call = {"method": method, "body": body, "headers": headers, **kwargs}
+        if timeout is not None:
+            call["timeout"] = timeout
+        response = self._request(url, **call)
+        if str(method).upper() == "GET" and getattr(response, "status", None) == 200:
+            self._cache.store(url, response, _cert_ttl_seconds(getattr(response, "headers", None)))
+        return response
+
+
+_cert_cache = _CertCache()
+_cert_request = _CachingCertRequest(google_requests.Request(), _cert_cache)
+
+
+def clear_cert_cache() -> None:
+    _cert_cache.clear()
+
+
+def _cert_ttl_seconds(headers) -> int:
+    raw = _cache_control(headers)
+    match = _MAX_AGE_RE.search(raw)
+    if match is None:
+        return _CERT_CACHE_FALLBACK_SECONDS
+    seconds = int(match.group(1))
+    if seconds <= 0:
+        return 0
+    return min(seconds, _CERT_CACHE_MAX_SECONDS)
+
+
+def _cache_control(headers) -> str:
+    if not headers:
+        return ""
+    try:
+        pairs = headers.items()
+    except AttributeError:
+        return ""
+    for key, value in pairs:
+        if str(key).casefold() == "cache-control":
+            return str(value or "")
+    return ""
+
+
 def verify_pubsub_token(token: str, audience: str, expected_email: str | None) -> bool:
     try:
-        claim = id_token.verify_oauth2_token(token, google_requests.Request(), audience)
+        claim = id_token.verify_oauth2_token(token, _cert_request, audience)
     except Exception:
         LOGGER.info("Rejected a Gmail tap because the Google signature did not match.")
         return False

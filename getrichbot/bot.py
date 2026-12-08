@@ -4,6 +4,7 @@ import asyncio
 import calendar
 import html
 import logging
+import threading
 import traceback
 import re
 import uuid
@@ -90,6 +91,11 @@ INCOME_CATEGORY_CALLBACK = "income_category"
 PAYMENT_METHOD_CALLBACK = "payment_method"
 PAYMENT_CHANNEL_CALLBACK = "payment_channel"
 PAYMENT_CONFIG_CACHE_WINDOW = timedelta(minutes=1)
+# Email rows share one monthly-summary rebuild. The wait is 2 seconds after
+# the latest email, so a burst rebuilds once. It is one daemon timer, not a
+# repeating job. Restarting during the wait leaves Monthly Summary until the
+# next rebuild. The Raw Expenses row is already written.
+EMAIL_SUMMARY_DEBOUNCE_SECONDS = 2.0
 REFRESH_PAYMENT_COMMANDS = ("refreshpayments", "refreshpayment")
 DUPLICATE_NOT_LOGGED_TEXT = "The new row was not logged."
 HELP_TEXT = """Send expenses naturally:
@@ -286,6 +292,10 @@ class FinanceBot:
         self._household_loop = None
         # In-flight group-post retries. There is no timer. Each task ends after one retry.
         self._group_post_tasks: set[asyncio.Task] = set()
+        self.email_summary_debounce_seconds = EMAIL_SUMMARY_DEBOUNCE_SECONDS
+        self._summary_lock = threading.Lock()
+        self._summary_timer: threading.Timer | None = None
+        self._summary_months: set[str] = set()
 
     def _ai(self):
         if not self.settings.openai_api_key:
@@ -2362,10 +2372,35 @@ class FinanceBot:
 
     def log_email_row(self, row: ExpenseRow) -> WriteOutcome:
         # Mail is logged immediately. The Gmail message id still blocks the same mail.
-        self._append_expense(row)
+        # The monthly summary waits so a burst of emails rebuilds it once.
+        self.sheets.append_expense(self.settings.raw_expenses_sheet, row)
+        self._schedule_email_summary(row.timestamp.strftime("%Y-%m"))
         self._remember_logged(row)
         self._schedule_card_use_warning(row)
         return WriteOutcome(logged=True, text=self._email_logged_line(row))
+
+    def _schedule_email_summary(self, month: str) -> None:
+        delay = self.email_summary_debounce_seconds
+        with self._summary_lock:
+            self._summary_months.add(month)
+            if self._summary_timer is not None:
+                self._summary_timer.cancel()
+            timer = threading.Timer(delay, self._run_email_summary)
+            timer.daemon = True
+            timer.name = "email-summary"
+            self._summary_timer = timer
+            timer.start()
+
+    def _run_email_summary(self) -> None:
+        with self._summary_lock:
+            months = sorted(self._summary_months)
+            self._summary_months.clear()
+            self._summary_timer = None
+        for month in months:
+            try:
+                self._refresh_monthly_summary(month)
+            except Exception:
+                LOGGER.exception("Monthly summary rebuild after email did not finish.")
 
     def _drop_duplicate_copies(self, pending: PendingDuplicate) -> None:
         entry_id = pending.row.entry_id

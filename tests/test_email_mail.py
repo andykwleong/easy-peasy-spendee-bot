@@ -214,6 +214,9 @@ def service_for(config, categories: tuple[str, ...] = ("Food", "Groceries", INCO
         authorize=lambda _headers: True,
         now=lambda: datetime(2026, 10, 5, 9, 0, tzinfo=SINGAPORE),
     )
+    # Existing tests expect one attempt. The retry test sets the real waits.
+    service.push_retry_waits = ()
+    service.push_retry_sleep = lambda _seconds: None
     return service, mailbox, state, writer
 
 

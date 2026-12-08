@@ -70,6 +70,8 @@ class EmailDuplicateTests(unittest.TestCase):
         self.assertNotIn("duplicate", second.text.casefold())
         self.assertEqual([row.entry_id for row in sheets.rows], ["mail01", "mail02"])
         self.assertEqual(bot.pending_duplicates, {})
+        if bot._summary_timer is not None:
+            bot._summary_timer.cancel()
 
     def test_the_same_gmail_message_id_logs_once(self):
         config = parse_payment_config(
@@ -108,3 +110,5 @@ class EmailDuplicateTests(unittest.TestCase):
         self.assertEqual(len(sheets.rows), 1)
         self.assertEqual(sheets.rows[0].amount, Decimal("18.50"))
         self.assertEqual(state.get("gmail_message_id:same-mail"), "logged")
+        if bot._summary_timer is not None:
+            bot._summary_timer.cancel()

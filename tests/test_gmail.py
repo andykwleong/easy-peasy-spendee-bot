@@ -72,7 +72,7 @@ class EmailWatchTests(unittest.TestCase):
         self.assertEqual(service.start(), [])
         self.assertEqual(mailbox.watch_calls, 0)
         self.assertEqual(mailbox.fetch_calls, 0)
-        status, payload = service.handle_http("POST", {}, b"{}")
+        status, payload = _accepted(service, {}, b"{}")
         self.assertEqual(status, 200)
         self.assertEqual(payload["ok"], True)
         self.assertEqual(mailbox.watch_calls, 0)
@@ -246,7 +246,7 @@ class EmailWatchTests(unittest.TestCase):
         state.set(HISTORY_KEY, "50")
         mailbox.added = ["buy"]
         mailbox.messages["buy"] = (PURCHASE_SUBJECT, FOODPANDA_BODY, ("person-a@example.com",))
-        status, payload = service.handle_http("POST", {"authorization": "Bearer test-token"}, body)
+        status, payload = _accepted(service, {"authorization": "Bearer test-token"}, body)
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
         self.assertEqual(mailbox.fetch_calls, 1)
@@ -340,6 +340,8 @@ class EmailWatchTests(unittest.TestCase):
             authorize=lambda _headers: True,
             now=lambda: datetime(2026, 10, 5, 9, 0, tzinfo=SINGAPORE),
         )
+        service.push_retry_waits = ()
+        service.push_retry_sleep = lambda _seconds: None
         mail = (
             "A transaction of SGD 18.50 was made with your card ending 1111 "
             "on 05/10/2026 at Sample Shop.\n"
@@ -348,9 +350,9 @@ class EmailWatchTests(unittest.TestCase):
         mailbox.messages["buy"] = ("card transaction alert", mail, ("person-a@example.com",))
 
         app.gmail_push = service.handle_http
-        waiting, waiting_payload = service.handle_http("POST", {"authorization": "Bearer test-token"}, body)
-        self.assertEqual(waiting, 503)
-        self.assertFalse(waiting_payload["ok"])
+        waiting, waiting_payload = _accepted(service, {"authorization": "Bearer test-token"}, body)
+        self.assertEqual(waiting, 200)
+        self.assertTrue(waiting_payload["ok"])
         self.assertEqual(writer.rows, [])
         self.assertEqual(mailbox.fetch_calls, 0)
 
@@ -364,6 +366,7 @@ class EmailWatchTests(unittest.TestCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(payload)["ok"], True)
+        self.assertTrue(service.wait_for_pushes())
         self.assertEqual(state.get(BACKLOG_KEY), None)
         self.assertEqual(len(writer.rows), 1)
         row = writer.rows[0]
@@ -446,6 +449,8 @@ class EmailWatchTests(unittest.TestCase):
             authorize=lambda _headers: True,
             now=lambda: datetime(2026, 10, 5, 9, 0, tzinfo=SINGAPORE),
         )
+        service.push_retry_waits = ()
+        service.push_retry_sleep = lambda _seconds: None
         self.assertFalse(service._notifier_bound)
         self.assertIsNone(state.get(HISTORY_KEY))
         mail = (
@@ -464,9 +469,9 @@ class EmailWatchTests(unittest.TestCase):
             }
         ).encode()
 
-        early_status, early_payload = service.handle_http("POST", {"authorization": "Bearer test-token"}, body)
-        self.assertEqual(early_status, 503)
-        self.assertFalse(early_payload["ok"])
+        early_status, early_payload = _accepted(service, {"authorization": "Bearer test-token"}, body)
+        self.assertEqual(early_status, 200)
+        self.assertTrue(early_payload["ok"])
         self.assertEqual(writer.rows, [])
 
         service.start_tap()
@@ -476,7 +481,7 @@ class EmailWatchTests(unittest.TestCase):
 
         self.assertEqual(state.get(HISTORY_KEY), "80")
         self.assertFalse(service._notifier_bound)
-        status, payload = service.handle_http("POST", {"authorization": "Bearer test-token"}, body)
+        status, payload = _accepted(service, {"authorization": "Bearer test-token"}, body)
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
         self.assertEqual(len(writer.rows), 1)
@@ -508,7 +513,7 @@ class EmailWatchTests(unittest.TestCase):
         service._notify = sent.append
         service._notifier_bound = True
 
-        status, payload = service.handle_http("POST", {"authorization": "Bearer test-token"}, _push_body("250"))
+        status, payload = _accepted(service, {"authorization": "Bearer test-token"}, _push_body("250"))
 
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
@@ -529,13 +534,13 @@ class EmailWatchTests(unittest.TestCase):
         service._notifier_bound = True
         body = _push_body("200")
 
-        status, payload = service.handle_http("POST", {"authorization": "Bearer test-token"}, body)
-        self.assertNotEqual(status, 200)
-        self.assertFalse(payload["ok"])
+        status, payload = _accepted(service, {"authorization": "Bearer test-token"}, body)
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
         self.assertEqual(mailbox.history_calls, 0)
 
         sheet.limited = False
-        status, payload = service.handle_http("POST", {"authorization": "Bearer test-token"}, body)
+        status, payload = _accepted(service, {"authorization": "Bearer test-token"}, body)
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
         self.assertEqual(mailbox.history_calls, 1)
@@ -553,25 +558,25 @@ class EmailWatchTests(unittest.TestCase):
         service._notifier_bound = True
         body = _push_body("200")
 
-        first_status, _first_payload = service.handle_http("POST", {"authorization": "Bearer test-token"}, body)
-        self.assertEqual(first_status, 500)
+        first_status, _first_payload = _accepted(service, {"authorization": "Bearer test-token"}, body)
+        self.assertEqual(first_status, 200)
         calls_after_first = sheet.calls
         self.assertEqual(sent, ["The sheet limit stopped the tap before a mail was opened."])
 
-        second_status, _second_payload = service.handle_http("POST", {"authorization": "Bearer test-token"}, body)
-        self.assertEqual(second_status, 500)
+        second_status, _second_payload = _accepted(service, {"authorization": "Bearer test-token"}, body)
+        self.assertEqual(second_status, 200)
         self.assertGreater(sheet.calls, calls_after_first)
         self.assertEqual(sent, ["The sheet limit stopped the tap before a mail was opened."])
 
         sheet.limited = False
-        ok_status, ok_payload = service.handle_http("POST", {"authorization": "Bearer test-token"}, body)
+        ok_status, ok_payload = _accepted(service, {"authorization": "Bearer test-token"}, body)
         self.assertEqual(ok_status, 200)
         self.assertTrue(ok_payload["ok"])
         self.assertEqual(len(sent), 1)
 
         sheet.limited = True
-        third_status, _third_payload = service.handle_http("POST", {"authorization": "Bearer test-token"}, body)
-        self.assertEqual(third_status, 500)
+        third_status, _third_payload = _accepted(service, {"authorization": "Bearer test-token"}, body)
+        self.assertEqual(third_status, 200)
         self.assertEqual(sent, [
             "The sheet limit stopped the tap before a mail was opened.",
             "The sheet limit stopped the tap before a mail was opened.",
@@ -585,16 +590,16 @@ class EmailWatchTests(unittest.TestCase):
         service._notifier_bound = True
         body = _push_body("200")
 
-        status, payload = service.handle_http("POST", {"authorization": "Bearer test-token"}, body)
-        self.assertEqual(status, 500)
-        self.assertFalse(payload["ok"])
+        status, payload = _accepted(service, {"authorization": "Bearer test-token"}, body)
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
         self.assertEqual(mailbox.fetch_calls, 0)
         self.assertEqual(writer.rows, [])
         self.assertEqual(sent, ["The sheet connection failed before a mail was opened. I will try again."])
         self.assertNotIn("This mail was not logged.", sent)
 
-        again, _again_payload = service.handle_http("POST", {"authorization": "Bearer test-token"}, body)
-        self.assertEqual(again, 500)
+        again, _again_payload = _accepted(service, {"authorization": "Bearer test-token"}, body)
+        self.assertEqual(again, 200)
         self.assertEqual(sent, ["The sheet connection failed before a mail was opened. I will try again."])
 
     def test_failure_while_opening_a_message_still_says_this_mail_was_not_logged(self):
@@ -612,10 +617,10 @@ class EmailWatchTests(unittest.TestCase):
         service._notify = sent.append
         service._notifier_bound = True
 
-        status, payload = service.handle_http("POST", {"authorization": "Bearer test-token"}, _push_body("200"))
+        status, payload = _accepted(service, {"authorization": "Bearer test-token"}, _push_body("200"))
 
-        self.assertEqual(status, 500)
-        self.assertFalse(payload["ok"])
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
         self.assertEqual(mailbox.fetch_calls, 1)
         self.assertEqual(writer.rows, [])
         self.assertEqual(sent, ["This mail was not logged."])
@@ -635,10 +640,10 @@ class EmailWatchTests(unittest.TestCase):
         service._notify = sent.append
         service._notifier_bound = True
 
-        status, payload = service.handle_http("POST", {"authorization": "Bearer test-token"}, _push_body("200"))
+        status, payload = _accepted(service, {"authorization": "Bearer test-token"}, _push_body("200"))
 
-        self.assertEqual(status, 500)
-        self.assertFalse(payload["ok"])
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
         self.assertEqual(mailbox.fetch_calls, 1)
         self.assertEqual(writer.rows, [])
         self.assertEqual(sent, ["The sheet limit stopped me from logging this mail."])
@@ -746,6 +751,8 @@ def _signed_in_service(mailbox=None, state=None):
         authorize=lambda _headers: True,
         now=lambda: datetime(2026, 10, 5, 9, 0, tzinfo=SINGAPORE),
     )
+    service.push_retry_waits = ()
+    service.push_retry_sleep = lambda _seconds: None
     sent = []
     service._notify = sent.append
     service._notifier_bound = True
@@ -759,18 +766,18 @@ class GmailSignInNoticeTests(unittest.TestCase):
         service, mailbox, state, writer, sent = _signed_in_service(mailbox)
         state.set(HISTORY_KEY, "100")
 
-        statuses = [service.handle_http("POST", {}, _push_body("200"))[0] for _ in range(3)]
+        statuses = [_accepted(service, {}, _push_body("200"))[0] for _ in range(3)]
 
-        self.assertEqual(statuses, [500, 500, 500])
+        self.assertEqual(statuses, [200, 200, 200])
         self.assertEqual(sent, [GMAIL_STOPPED_TEXT])
         self.assertEqual(state.get(GMAIL_STOPPED_KEY), "yes")
         self.assertEqual(writer.rows, [])
         self.assertNotIn("sheet", GMAIL_STOPPED_TEXT.casefold())
 
         restarted, _mailbox, _state, restarted_writer, restarted_sent = _signed_in_service(mailbox, state)
-        restarted_statuses = [restarted.handle_http("POST", {}, _push_body("200"))[0] for _ in range(2)]
+        restarted_statuses = [_accepted(restarted, {}, _push_body("200"))[0] for _ in range(2)]
 
-        self.assertEqual(restarted_statuses, [500, 500])
+        self.assertEqual(restarted_statuses, [200, 200])
         self.assertEqual(restarted_sent, [])
         self.assertEqual(restarted_writer.rows, [])
         self.assertEqual(state.get(GMAIL_STOPPED_KEY), "yes")
@@ -780,18 +787,18 @@ class GmailSignInNoticeTests(unittest.TestCase):
         mailbox.reject_reads = True
         service, mailbox, state, _writer, sent = _signed_in_service(mailbox)
         state.set(HISTORY_KEY, "100")
-        service.handle_http("POST", {}, _push_body("200"))
+        _accepted(service, {}, _push_body("200"))
         self.assertEqual(sent, [GMAIL_STOPPED_TEXT])
 
         mailbox.reject_reads = False
-        status, payload = service.handle_http("POST", {}, _push_body("200"))
+        status, payload = _accepted(service, {}, _push_body("200"))
 
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
         self.assertEqual(state.get(GMAIL_STOPPED_KEY), "")
 
         mailbox.reject_reads = True
-        service.handle_http("POST", {}, _push_body("200"))
+        _accepted(service, {}, _push_body("200"))
         self.assertEqual(sent, [GMAIL_STOPPED_TEXT, GMAIL_STOPPED_TEXT])
 
     def test_stop_does_not_clear_the_marker(self):
@@ -799,7 +806,7 @@ class GmailSignInNoticeTests(unittest.TestCase):
         mailbox.reject_reads = True
         service, mailbox, state, _writer, sent = _signed_in_service(mailbox)
         state.set(HISTORY_KEY, "100")
-        service.handle_http("POST", {}, _push_body("200"))
+        _accepted(service, {}, _push_body("200"))
 
         mailbox.reject_reads = False
         replies = service.pause()
@@ -831,10 +838,10 @@ class GmailSignInNoticeTests(unittest.TestCase):
         service, _mailbox, state, writer, sent = _signed_in_service(mailbox)
         state.set(HISTORY_KEY, "100")
 
-        status, payload = service.handle_http("POST", {}, _push_body("200"))
+        status, payload = _accepted(service, {}, _push_body("200"))
 
-        self.assertEqual(status, 500)
-        self.assertFalse(payload["ok"])
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
         self.assertEqual(writer.rows, [])
         self.assertEqual(sent, [GMAIL_STOPPED_TEXT])
 
@@ -871,15 +878,15 @@ class GmailSignInNoticeTests(unittest.TestCase):
         service._notifier_bound = False
         state.set(HISTORY_KEY, "100")
 
-        service.handle_http("POST", {}, _push_body("200"))
-        service.handle_http("POST", {}, _push_body("200"))
+        _accepted(service, {}, _push_body("200"))
+        _accepted(service, {}, _push_body("200"))
 
         self.assertEqual(service._queued_notices, [GMAIL_STOPPED_TEXT])
         self.assertIsNone(state.get(GMAIL_STOPPED_KEY))
         self.assertEqual(sent, [])
 
         mailbox.reject_reads = False
-        status, payload = service.handle_http("POST", {}, _push_body("200"))
+        status, payload = _accepted(service, {}, _push_body("200"))
 
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
@@ -892,7 +899,7 @@ class GmailSignInNoticeTests(unittest.TestCase):
         service, _mailbox, state, _writer, sent = _signed_in_service(mailbox)
         service._notifier_bound = False
         state.set(HISTORY_KEY, "100")
-        service.handle_http("POST", {}, _push_body("200"))
+        _accepted(service, {}, _push_body("200"))
 
         async def send(text):
             sent.append(text)
@@ -903,7 +910,7 @@ class GmailSignInNoticeTests(unittest.TestCase):
                 await asyncio.sleep(0)
 
         asyncio.run(bind())
-        service.handle_http("POST", {}, _push_body("200"))
+        _accepted(service, {}, _push_body("200"))
 
         self.assertEqual(sent, [GMAIL_STOPPED_TEXT])
         self.assertEqual(state.get(GMAIL_STOPPED_KEY), "yes")
@@ -923,11 +930,11 @@ class GmailSignInNoticeTests(unittest.TestCase):
             sent.append(text)
 
         service._notify = notify
-        service.handle_http("POST", {}, _push_body("200"))
+        _accepted(service, {}, _push_body("200"))
         self.assertEqual(sent, [])
         self.assertEqual(state.get(GMAIL_STOPPED_KEY), "")
 
-        service.handle_http("POST", {}, _push_body("200"))
+        _accepted(service, {}, _push_body("200"))
         self.assertEqual(sent, [GMAIL_STOPPED_TEXT])
         self.assertEqual(state.get(GMAIL_STOPPED_KEY), "yes")
 
@@ -943,9 +950,9 @@ class GmailSignInNoticeTests(unittest.TestCase):
         service, _mailbox, state, _writer, sent = _signed_in_service(mailbox, _Forgetful())
         state.set(HISTORY_KEY, "100")
 
-        statuses = [service.handle_http("POST", {}, _push_body("200"))[0] for _ in range(3)]
+        statuses = [_accepted(service, {}, _push_body("200"))[0] for _ in range(3)]
 
-        self.assertEqual(statuses, [500, 500, 500])
+        self.assertEqual(statuses, [200, 200, 200])
         self.assertEqual(sent, [])
         self.assertIsNone(state.get(GMAIL_STOPPED_KEY))
 
@@ -953,6 +960,14 @@ class GmailSignInNoticeTests(unittest.TestCase):
 def _http_error(status: int, reason: str) -> HttpError:
     response = type("Response", (), {"status": status, "reason": reason})()
     return HttpError(response, b"")
+
+
+def _accepted(service, headers, body):
+    """Return the tap's HTTP reply after the background worker has finished."""
+    status, payload = service.handle_http("POST", headers, body)
+    if not service.wait_for_pushes():
+        raise AssertionError("Gmail push worker did not finish")
+    return status, payload
 
 
 def _push_body(history_id: str) -> bytes:
@@ -1199,12 +1214,14 @@ class GmailHistoryTests(unittest.TestCase):
             authorize=lambda _headers: True,
             now=lambda: datetime(2026, 10, 5, 9, 0, tzinfo=SINGAPORE),
         )
+        service.push_retry_waits = ()
+        service.push_retry_sleep = lambda _seconds: None
         encoded = base64.urlsafe_b64encode(
             json.dumps({"emailAddress": "mailbox@example.com", "historyId": "200"}).encode()
         ).decode()
         body = json.dumps({"message": {"data": encoded, "messageId": "1"}, "subscription": "sub"}).encode()
 
-        status, payload = service.handle_http("POST", {"authorization": "Bearer test-token"}, body)
+        status, payload = _accepted(service, {"authorization": "Bearer test-token"}, body)
 
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])

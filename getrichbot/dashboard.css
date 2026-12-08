@@ -186,7 +186,27 @@ h2 { font-size: 1.7rem; letter-spacing: -0.03em; }
   outline-offset: 1px;
   border-color: var(--green);
 }
-.expense-line .primary { flex: 0 0 auto; }
+.expense-line .primary {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.expense-line .primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  background: var(--green);
+  color: white;
+  border-color: var(--green);
+}
+.expense-line .send-spin {
+  width: 16px;
+  height: 16px;
+  border-width: 2px;
+  border-color: rgba(255, 255, 255, 0.4);
+  border-top-color: #fff;
+}
 .expense-error { color: var(--red); }
 .expense-reply {
   background: var(--card);
@@ -194,7 +214,16 @@ h2 { font-size: 1.7rem; letter-spacing: -0.03em; }
   border-radius: 14px;
   padding: 12px 14px;
 }
+.expense-reply-head { display: flex; align-items: flex-start; gap: 8px; }
 .expense-reply-text { white-space: pre-wrap; }
+.expense-reply-head .expense-reply-text { flex: 1; margin: 0; }
+.expense-reply-close {
+  flex: none;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0 8px;
+  font-weight: 700;
+}
 .expense-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 
 .tx {

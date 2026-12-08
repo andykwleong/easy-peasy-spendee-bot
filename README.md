@@ -308,7 +308,7 @@ Payment configuration is read only when you use the bot. It is cached in memory 
 
 ## Private dashboard
 
-The dashboard is a window onto the same Google Sheet. It does not add a second set of numbers. The signed-in person can type an expense in the box at the top of every page. The text is the same text they would send in Telegram, and it goes to that same message handler. Payment and category questions stay under the box. They are not posted to the household group. A category on its own, such as Food, fills an expense that is waiting in that box. It does not change the last bank-email row. If nothing is waiting, the page says to use Fix tagging and changes nothing. After the row is saved, the same confirmation line a group purchase gets is sent to the household group. The sheet write happens first. The Recent dot shows whether Telegram accepted that post. A command that starts with `/` stays in Telegram. Fix tagging can correct a row that is already there. Leave the page open. A saved purchase shows up on its own, without a browser refresh. A purchase dated today appears at the top. A purchase dated earlier stays on its date. The page opens on the signed-in person's button. Andy opens on Andy. The other person opens on FX. After that, the button you pick stays until you log out or reload. Choices such as Both and No category stay as you left them. A change typed straight into the Google Sheet still needs a browser refresh.
+The dashboard is a window onto the same Google Sheet. It does not add a second set of numbers. The signed-in person can type an expense in the box at the top of every page. While Send is working, the button fades and shows a small spinning circle, and the words stay in the box until the list underneath has finished reloading. Each reply under the box has an X that hides that reply on this page only. Logging out or reloading the page clears those replies. Hiding one does not send anything to Telegram. The text is the same text they would send in Telegram, and it goes to that same message handler. Payment and category questions stay under the box. They are not posted to the household group. A category on its own, such as Food, fills an expense that is waiting in that box. It does not change the last bank-email row. If nothing is waiting, the page says to use Fix tagging and changes nothing. After the row is saved, the same confirmation line a group purchase gets is sent to the household group. The sheet write happens first. The Recent dot shows whether Telegram accepted that post. A command that starts with `/` stays in Telegram. Fix tagging can correct a row that is already there. Leave the page open. A saved purchase shows up on its own, without a browser refresh. A purchase dated today appears at the top. A purchase dated earlier stays on its date. The page opens on the signed-in person's button. Andy opens on Andy. The other person opens on FX. After that, the button you pick stays until you log out or reload. Choices such as Both and No category stay as you left them. A change typed straight into the Google Sheet still needs a browser refresh.
 
 Two ways to open it, and only for the two Telegram accounts already allowed to use the bot:
 
@@ -436,6 +436,8 @@ groceries 63 and 15.20
 ```
 
 `groceries 63 and 15.20` logs two separate grocery rows for today. This is not bill splitting; it is just a quick way to enter multiple separate expenses under the same category.
+
+If a message has a date and some words but no amount, the bot names what it found and asks you to send it again with the amount. The year is the current year. In 2026, `coffee 5 Nov` gets: `I found coffee on 5 Nov 2026, but the amount is missing. Send it again with the amount, for example: coffee 6 5 Nov.` A greeting such as `hello`, and a date on its own such as `5 Nov`, stay quiet. The same reply is used in the dashboard expense box.
 
 After a normal expense has a category, the bot asks which payment method was used. It only shows methods owned by the person who sent the expense. The expense is saved after a payment button is tapped. Income and fixed expenses do not ask for a payment method.
 
@@ -595,6 +597,8 @@ Use `card summary`, `card limits`, `/cards`, or `/cardlimits` to see only your o
 Use `card summary last month`, `cards last cycle`, or `card limits previous month` to see the previous card cycle. For cards using a billing-cycle reset day, this means the previous billing cycle, not the previous calendar month. For cards using `Calendar`, it naturally means the previous calendar month.
 
 You can also ask for a specific month or date, for example `card summary July 2026`, `card limits 2026-07`, or `cards 11 Aug`. The bot calculates the card cycle that contains that month or date.
+
+A purchase that mentions a card is still logged as an expense when it has an amount and is not asking for a summary. `cash card top up 100 25th nov transport` is an expense. `card summary`, `card spending`, and `my cards last month` are still the card summary. The summary words are summary, limit, spend, and spending. Those are checked before any number, so `card summary july 2026` stays a summary.
 
 To split one card into sub-limits, add multiple active rows in `Card Limits` for the same `Payment Method` and `Owner`, using different categories, payment channels, or both.
 

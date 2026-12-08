@@ -351,6 +351,24 @@ class DashboardExpenseTests(unittest.TestCase):
         self.assertEqual(sheets.records[0].category, "")
         self.assertEqual(sheets.state["last_bot_message_id"], "9001")
 
+    def test_a_dated_message_without_an_amount_asks_instead_of_staying_quiet(self):
+        app, sheets, _bot = app_for()
+
+        status, body = post(app, 111, {"text": "coffee 5 Nov"})
+
+        self.assertEqual(status, 200)
+        self.assertEqual(sheets.rows, [])
+        self.assertEqual(
+            body["replies"][0]["text"],
+            "I found coffee on 5 Nov 2026, but the amount is missing. "
+            "Send it again with the amount, for example: coffee 6 5 Nov.",
+        )
+
+        for quiet in ("thanks!", "hello", "5 nov"):
+            status, body = post(app, 111, {"text": quiet})
+            self.assertEqual(status, 200)
+            self.assertEqual(body["replies"], [], quiet)
+
     def test_bare_category_saves_the_waiting_telegram_expense(self):
         email = _email_row()
         _app, sheets, bot = _linked_app(email)

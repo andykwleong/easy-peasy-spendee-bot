@@ -51,7 +51,14 @@ from getrichbot.cards import (
 from getrichbot.image_utils import prepare_image_for_vision
 from getrichbot.logging_utils import configure_logging
 from getrichbot.models import CardUsageRecord, CardUsageRow, ExpenseDraft, ExpenseRecord, ExpenseRow
-from getrichbot.parser import categorize_description, extract_date_phrase, extract_standalone_date, parse_expense, parse_expenses
+from getrichbot.parser import (
+    _extract_expense_date,
+    categorize_description,
+    extract_date_phrase,
+    extract_standalone_date,
+    parse_expense,
+    parse_expenses,
+)
 from getrichbot.row_edits import category_for_linked_message, expense_kind, format_saved_row, match_category, parse_immediate_edit, plan_edit, record_for_message_id, row_for_immediate_correction
 from getrichbot.sheet_changes import SheetChanges
 from getrichbot.sheets import SheetsClient
@@ -462,6 +469,7 @@ class FinanceBot:
 
         draft = drafts[0] if drafts else None
         if draft is None:
+            await self._reply_if_amount_missing(update)
             return
 
         if draft.needs_date_confirmation:
@@ -506,6 +514,16 @@ class FinanceBot:
                 logged_line,
                 update.effective_chat.id,
             )
+
+    async def _reply_if_amount_missing(self, update: Update) -> None:
+        if update.message is None:
+            return
+        text = update.message.text or ""
+        found, leftover, _needs_confirmation = _extract_expense_date(text, datetime.now(SINGAPORE_TZ).date())
+        subject = _missing_amount_subject(leftover)
+        if found is None or not subject:
+            return
+        await update.message.reply_text(_missing_amount_message(subject, found))
 
     def _income_category_options(self, draft: ExpenseDraft) -> tuple[str, ...]:
         if re.search(r"\bincome\b", draft.raw_input, flags=re.IGNORECASE) is None:
@@ -812,10 +830,14 @@ class FinanceBot:
             await update.message.reply_text(HELP_TEXT)
             return True
 
-        card_summary_request = _parse_card_summary_request(text, datetime.now(SINGAPORE_TZ).date())
-        if card_summary_request is not None:
-            await self._reply_with_card_summary(update, card_summary_request)
-            return True
+        today = datetime.now(SINGAPORE_TZ).date()
+        # A summary word is decided before any amount, so "card summary july 2026"
+        # stays a summary even when 2026 can be read as money.
+        if not _loose_card_summary_is_an_expense(text, today):
+            card_summary_request = _parse_card_summary_request(text, today)
+            if card_summary_request is not None:
+                await self._reply_with_card_summary(update, card_summary_request)
+                return True
 
         if await self._reply_with_category_breakdown(update, text):
             return True
@@ -3913,44 +3935,45 @@ def _is_card_summary_request(text: str) -> bool:
     return _parse_card_summary_request(text, datetime.now(SINGAPORE_TZ).date()) is not None
 
 
-def _parse_card_summary_request(text: str, today: date) -> CardSummaryRequest | None:
-    normalized = " ".join(text.lower().strip().split())
-    if normalized.startswith("/"):
-        normalized = normalized[1:]
-    direct_matches = {
-        "cards",
-        "my cards",
-        "credit cards",
-        "my credit cards",
-        "card summary",
-        "cards summary",
-        "my card summary",
-        "my cards summary",
-        "credit card summary",
-        "credit cards summary",
-        "my credit card summary",
-        "my credit cards summary",
-        "card limits",
-        "card limit",
-        "cards limits",
-        "cards limit",
-        "my card limits",
-        "my card limit",
-        "my cards limits",
-        "my cards limit",
-        "credit card limits",
-        "credit card limit",
-        "credit cards limits",
-        "credit cards limit",
-        "my credit card limits",
-        "my credit card limit",
-        "my credit cards limits",
-        "my credit cards limit",
-    }
-    if normalized in direct_matches:
-        return CardSummaryRequest(reference_date=today, cycle_offset=0)
+_EXACT_CARD_SUMMARY_PHRASES = {
+    "cards",
+    "my cards",
+    "credit cards",
+    "my credit cards",
+    "card summary",
+    "cards summary",
+    "my card summary",
+    "my cards summary",
+    "credit card summary",
+    "credit cards summary",
+    "my credit card summary",
+    "my credit cards summary",
+    "card limits",
+    "card limit",
+    "cards limits",
+    "cards limit",
+    "my card limits",
+    "my card limit",
+    "my cards limits",
+    "my cards limit",
+    "credit card limits",
+    "credit card limit",
+    "credit cards limits",
+    "credit cards limit",
+    "my credit card limits",
+    "my credit card limit",
+    "my credit cards limits",
+    "my credit cards limit",
+}
+_EXACT_CARD_SUMMARY_RE = re.compile(r"(?:my\s+)?(?:credit\s+)?cards?\s+(?:summary|limits?)")
+_CARD_SUMMARY_WORD_RE = re.compile(r"\b(?:summary|summaries|limit|limits|spend|spending)\b")
+_MISSING_AMOUNT_FILLER_RE = re.compile(r"^(?:on|at|for|spent)\b|(?:on|at|for|spent)$", re.IGNORECASE)
+_SHORT_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
-    if re.fullmatch(r"(?:my\s+)?(?:credit\s+)?cards?\s+(?:summary|limits?)", normalized) is not None:
+
+def _parse_card_summary_request(text: str, today: date) -> CardSummaryRequest | None:
+    normalized = _normalized_card_summary_text(text)
+    if _is_exact_card_summary_phrase(normalized):
         return CardSummaryRequest(reference_date=today, cycle_offset=0)
 
     if not _looks_like_card_summary_request(normalized):
@@ -3969,9 +3992,69 @@ def _parse_card_summary_request(text: str, today: date) -> CardSummaryRequest | 
     )
 
 
+def _normalized_card_summary_text(text: str) -> str:
+    normalized = " ".join(text.lower().strip().split())
+    if normalized.startswith("/"):
+        return normalized[1:]
+    return normalized
+
+
+def _is_exact_card_summary_phrase(normalized: str) -> bool:
+    if normalized in _EXACT_CARD_SUMMARY_PHRASES:
+        return True
+    return _EXACT_CARD_SUMMARY_RE.fullmatch(normalized) is not None
+
+
+def _loose_card_summary_is_an_expense(text: str, today: date) -> bool:
+    """The loose card rule matched, there is no summary word, and an amount is present.
+
+    The summary word is checked before the amount so a year in
+    'card summary july 2026' cannot turn that request into an expense.
+    """
+    normalized = _normalized_card_summary_text(text)
+    if _is_exact_card_summary_phrase(normalized):
+        return False
+    if not _looks_like_card_summary_request(normalized):
+        return False
+    if _CARD_SUMMARY_WORD_RE.search(normalized):
+        return False
+    return _expense_text_has_amount(text, today)
+
+
+def _expense_text_has_amount(text: str, today: date) -> bool:
+    drafts = parse_expenses(text, logged_by="", me_label="", wife_label="", today=today)
+    return any(draft.amount > 0 and not draft.money_problem for draft in drafts)
+
+
+def _missing_amount_subject(leftover: str) -> str:
+    words = [word.strip(" ,:-") for word in (leftover or "").split()]
+    words = [word for word in words if word]
+    while words and _MISSING_AMOUNT_FILLER_RE.fullmatch(words[0]):
+        words.pop(0)
+    while words and _MISSING_AMOUNT_FILLER_RE.fullmatch(words[-1]):
+        words.pop()
+    return " ".join(words)
+
+
+def _short_month_date(value: date, *, with_year: bool) -> str:
+    text = f"{value.day} {_SHORT_MONTHS[value.month - 1]}"
+    if with_year:
+        return f"{text} {value.year}"
+    return text
+
+
+def _missing_amount_message(subject: str, when: date) -> str:
+    found = _short_month_date(when, with_year=True)
+    sample = _short_month_date(when, with_year=False)
+    return (
+        f"I found {subject} on {found}, but the amount is missing. "
+        f"Send it again with the amount, for example: {subject} 6 {sample}."
+    )
+
+
 def _looks_like_card_summary_request(normalized: str) -> bool:
     has_card_word = re.search(r"\b(?:card|cards|cardlimits|credit card|credit cards)\b", normalized) is not None
-    has_summary_word = re.search(r"\b(?:summary|summaries|limit|limits|spend|spending)\b", normalized) is not None
+    has_summary_word = _CARD_SUMMARY_WORD_RE.search(normalized) is not None
     has_period_word = (
         re.search(r"\b(?:last|previous|this)\s+(?:month|cycle)\b", normalized) is not None
         or re.search(r"\b\d{4}-\d{1,2}\b", normalized) is not None

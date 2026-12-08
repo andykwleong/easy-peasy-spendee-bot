@@ -7,6 +7,8 @@ The signed-in person types the same expense text they would send in Telegram. Th
 - `add-box` shows the expense box after sign-in and hides it on the locked page.
 - `add-payment` asks for a payment method and does not add a row until a button is chosen.
 - `add-row` writes the row through that button and shows it for the signed-in person.
+- `add-sending` fades the Send button, shows a small spinning circle, and keeps the typed words in the box while the send is working.
+- `add-dismiss` puts an X on each reply under the box. The X hides that reply on this page only.
 
 ## How to get to it (user POV)
 
@@ -33,11 +35,13 @@ Preconditions:
 - **Read the sheet after the button.** Run `python3 .cursor/skills/verify-getrichbot/scripts/verify_dashboard.py sheet-show --scope Alex --path .cursor/skills/verify-getrichbot/artifacts/add-expense/after.json`. The file has lunch, Food, 23.40, and Sample Visa. The lunch row's `message_status` is `Message sent`. The before file has no lunch row.
 - **Capture the logged row.** Run `python3 .cursor/skills/verify-getrichbot/scripts/verify_dashboard.py browser-screenshot --path .cursor/skills/verify-getrichbot/artifacts/add-expense/logged.png` and `python3 .cursor/skills/verify-getrichbot/scripts/verify_dashboard.py browser-snapshot --aria --path .cursor/skills/verify-getrichbot/artifacts/add-expense/logged.aria.txt`.
 - **Record hosts.** Run `python3 .cursor/skills/verify-getrichbot/scripts/verify_dashboard.py browser-hosts --path .cursor/skills/verify-getrichbot/artifacts/add-expense/hosts.txt`.
+- **Dismiss one reply.** On a fresh launch, sign in and run `python3 .cursor/skills/verify-getrichbot/scripts/verify_dashboard.py browser-fill --label "Expense text" --value "coffee 5 Nov"`. Then run `python3 .cursor/skills/verify-getrichbot/scripts/verify_dashboard.py browser-click --role button --name "Send expense" --wait-text "I found coffee on 5 Nov 2026"`. Then run `python3 .cursor/skills/verify-getrichbot/scripts/verify_dashboard.py browser-click --role button --name "Dismiss reply"`. Then run `python3 .cursor/skills/verify-getrichbot/scripts/verify_dashboard.py browser-expect --contains "Add an expense" --absent "I found coffee"`. The X hides that reply on this page only.
 
 ## Gotchas
 
 - The payment question contains the word lunch. A row is logged only after Sample Visa is chosen. Check the sheet file from before the click as well as the page.
 - Sample cafe already uses Sample Visa. The new row is the one whose shop is lunch and whose amount is $23.40.
 - The server's today for Month is 26 Sep 2026. The typed expense is dated the real today, so it shows on Recent and may be outside the September month table.
+- While Send is working the button says `Sending...`, fades, and shows a small spinning circle. The typed words stay in the box until that send finishes. A normal click is too fast to photograph, so a paused request was used for that picture.
 - Do not run `python -m getrichbot.bot`. That command is refused because Railway already runs the only live bot.
 - This server records the household confirmation in memory and does not call Telegram. The lunch row's `message_status` is how that record shows on the page.

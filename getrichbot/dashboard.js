@@ -320,6 +320,9 @@ function mountWidget() {
 }
 
 function render() {
+  const liveExpense = document.querySelector('input[aria-label="Expense text"]');
+  const expenseFocused = !!liveExpense && document.activeElement === liveExpense;
+  const expenseCaret = expenseFocused ? liveExpense.selectionStart : null;
   app.replaceChildren();
   const shell = el("div");
   shell.append(renderTop());
@@ -335,7 +338,17 @@ function render() {
   shell.append(main);
   if (state.pendingDelete) shell.append(renderDeletePopup());
   app.append(shell);
+  restoreExpenseFocus(expenseFocused, expenseCaret);
   wakeWatch();
+}
+
+function restoreExpenseFocus(focused, caret) {
+  if (!focused) return;
+  const input = document.querySelector('input[aria-label="Expense text"]');
+  if (!input) return;
+  input.focus();
+  const pos = caret == null ? input.value.length : Math.min(caret, input.value.length);
+  input.setSelectionRange(pos, pos);
 }
 
 function renderTop() {
@@ -397,22 +410,32 @@ function renderExpenseBox() {
   input.placeholder = "lunch 23.40";
   input.setAttribute("aria-label", "Expense text");
   input.autocomplete = "off";
-  input.disabled = state.expenseBusy;
+  input.readOnly = state.expenseBusy;
   input.addEventListener("input", (event) => {
     state.expenseText = event.target.value;
   });
-  const send = el("button", "primary", state.expenseBusy ? "Sending..." : "Send");
+  const send = el("button", "primary");
   send.type = "submit";
-  send.disabled = state.expenseBusy;
   send.setAttribute("aria-label", "Send expense");
+  paintSendButton(send);
   line.append(input, send);
   box.append(line);
   if (state.expenseError) box.append(el("p", "expense-error", state.expenseError));
   const replies = el("div", "expense-replies");
   replies.setAttribute("aria-live", "polite");
-  state.expenseReplies.forEach((reply) => {
+  state.expenseReplies.forEach((reply, index) => {
     const block = el("div", "expense-reply");
-    block.append(el("p", "expense-reply-text", reply.text || ""));
+    const head = el("div", "expense-reply-head");
+    head.append(el("p", "expense-reply-text", reply.text || ""));
+    const close = el("button", "text-btn expense-reply-close", "X");
+    close.type = "button";
+    close.setAttribute("aria-label", "Dismiss reply");
+    close.addEventListener("click", () => {
+      state.expenseReplies.splice(index, 1);
+      render();
+    });
+    head.append(close);
+    block.append(head);
     const buttons = Array.isArray(reply.buttons) ? reply.buttons : [];
     if (buttons.length) {
       const row = el("div", "expense-buttons");
@@ -446,14 +469,46 @@ function onExpenseSubmit(event) {
   sendExpense({ text: text });
 }
 
+function paintSendButton(send) {
+  send.disabled = state.expenseBusy;
+  send.classList.toggle("is-busy", state.expenseBusy);
+  send.setAttribute("aria-busy", state.expenseBusy ? "true" : "false");
+  send.replaceChildren();
+  if (state.expenseBusy) {
+    send.append(sendSpinner(), document.createTextNode("Sending..."));
+    return;
+  }
+  send.textContent = "Send";
+}
+
+function sendSpinner() {
+  const spin = deleteSpinner();
+  spin.classList.add("send-spin");
+  return spin;
+}
+
+function markExpenseBusy() {
+  const box = document.querySelector(".expense-box");
+  const input = box && box.querySelector('input[aria-label="Expense text"]');
+  const send = box && box.querySelector('button[aria-label="Send expense"]');
+  if (!box || !input || !send) {
+    render();
+    return;
+  }
+  input.readOnly = true;
+  paintSendButton(send);
+  const error = box.querySelector(".expense-error");
+  if (error) error.remove();
+}
+
 async function sendExpense(payload) {
   if (state.expenseBusy) return;
   state.expenseBusy = true;
   state.expenseError = "";
-  render();
+  markExpenseBusy();
   const result = await postExpense(payload);
-  state.expenseBusy = false;
   if (result.status === 401) {
+    state.expenseBusy = false;
     stopWatching();
     state.payload = null;
     state.expenseText = "";
@@ -464,14 +519,16 @@ async function sendExpense(payload) {
     return;
   }
   if (!result.ok) {
+    state.expenseBusy = false;
     state.expenseError = expenseErrorText(result.error);
     render();
     return;
   }
-  if (payload.text) state.expenseText = "";
   state.expenseReplies = result.replies.length ? result.replies : [{ text: "No reply. Nothing was logged.", buttons: [] }];
-  const loaded = await loadDashboard({ quiet: true });
-  if (!loaded) render();
+  await loadDashboard({ quiet: true });
+  if (payload.text) state.expenseText = "";
+  state.expenseBusy = false;
+  render();
 }
 
 function expenseErrorText(error) {

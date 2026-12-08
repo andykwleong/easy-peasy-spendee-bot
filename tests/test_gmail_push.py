@@ -16,6 +16,7 @@ from getrichbot.gmail_watch import BACKLOG_KEY
 from getrichbot.gmail_watch import HISTORY_KEY
 from getrichbot.gmail_watch import PUSH_RETRY_WAITS_SECONDS
 from getrichbot.gmail_watch import EmailService
+from getrichbot.gmail_watch import WriteOutcome
 from getrichbot.gmail_watch import entry_id_for_gmail_message
 from getrichbot.sheets import SheetsClient
 from test_email_duplicate import Settings
@@ -108,7 +109,8 @@ class ImmediatePushTests(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertTrue(service.wait_for_pushes())
 
-        self.assertEqual(PUSH_RETRY_WAITS_SECONDS, (2.0, 4.0, 8.0))
+        self.assertEqual(PUSH_RETRY_WAITS_SECONDS[:3], (2.0, 4.0, 8.0))
+        self.assertEqual(PUSH_RETRY_WAITS_SECONDS[-1], 1800.0)
         self.assertEqual(slept, [2.0, 4.0])
         self.assertEqual(attempts["count"], 3)
         self.assertEqual(len(writer.rows), 1)
@@ -126,6 +128,7 @@ class StartupCatchUpTests(unittest.TestCase):
 
         with self.assertLogs("getrichbot.gmail_watch", level="INFO") as logs:
             messages = service.start()
+            self.assertTrue(service.wait_for_pushes())
 
         self.assertEqual(len(writer.rows), 1)
         self.assertEqual(writer.rows[0].description, "fp*Food Panda")
@@ -156,6 +159,7 @@ class StartupCatchUpTests(unittest.TestCase):
 
         mailbox.fetch = fetch
         service.start()
+        self.assertTrue(service.wait_for_pushes())
 
         self.assertEqual(writer.rows, [])
         self.assertEqual(state.get(HISTORY_KEY), "100")
@@ -212,6 +216,138 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(sheet.rows[0].entry_id, entry_id_for_gmail_message("crash-mail"))
         self.assertEqual(state.get("gmail_message_id:crash-mail"), "logged")
         self.assertEqual(state.get(HISTORY_KEY), "200")
+
+
+class RetryScheduleTests(unittest.TestCase):
+    def test_retries_continue_past_the_short_waits_and_repeat_the_last_delay(self):
+        service, mailbox, state, _writer = service_for(config_with())
+        state.set(HISTORY_KEY, "100")
+        mailbox.next_history = "180"
+        attempts = {"count": 0}
+        slept = []
+
+        def added_since(start_history_id):
+            attempts["count"] += 1
+            if attempts["count"] < 5:
+                raise RuntimeError("still down")
+            return [], "180"
+
+        mailbox.added_since = added_since
+        service.push_retry_waits = (2.0, 4.0)
+        service.push_retry_sleep = slept.append
+        sent = []
+        service._notify = sent.append
+        service._notifier_bound = True
+
+        status, payload = service.handle_http("POST", {}, _body())
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(service.wait_for_pushes())
+
+        self.assertEqual(slept, [2.0, 4.0, 4.0, 4.0])
+        self.assertEqual(state.get(HISTORY_KEY), "180")
+        self.assertEqual(sent, ["The sheet connection failed before a mail was opened. I will try again."])
+
+    def test_the_daily_job_runs_the_same_catch_up_as_a_tap(self):
+        service, mailbox, state, writer = service_for(config_with())
+        state.set(HISTORY_KEY, "100")
+        mailbox.added = ["buy"]
+        mailbox.messages["buy"] = (PURCHASE_SUBJECT, FOODPANDA_BODY, ("person-a@example.com",))
+
+        service.run_daily_catch_up()
+        self.assertTrue(service.wait_for_pushes())
+
+        self.assertEqual(mailbox.watch_calls, 1)
+        self.assertEqual(len(writer.rows), 1)
+        self.assertEqual(state.get(HISTORY_KEY), "200")
+
+        service.pause()
+        mailbox.watch_calls = 0
+        mailbox.added = ["later"]
+        service.run_daily_catch_up()
+        self.assertTrue(service.wait_for_pushes())
+        self.assertEqual(mailbox.watch_calls, 0)
+        self.assertEqual(len(writer.rows), 1)
+
+
+class CollisionTests(unittest.TestCase):
+    def test_a_taken_entry_id_is_not_treated_as_this_mail(self):
+        mailbox = FakeMailbox()
+        mailbox.added = ["crash-mail"]
+        mailbox.messages["crash-mail"] = (PURCHASE_SUBJECT, FOODPANDA_BODY, ("person-a@example.com",))
+        state = MemoryState()
+        state.set(HISTORY_KEY, "100")
+        taken = entry_id_for_gmail_message("crash-mail", 0)
+        sheet = _SheetRows()
+        sheet.rows.append(_Row(taken))
+        context = _Remembering(config_with(), ("Food",), sheet)
+        calls = {"n": 0}
+
+        def write(row):
+            calls["n"] += 1
+            sheet.rows.append(row)
+            raise RuntimeError("died after append")
+
+        service = EmailService(
+            active_settings(),
+            mailbox,
+            state,
+            context,
+            write,
+            now=lambda: datetime(2026, 10, 5, 9, 0, tzinfo=SINGAPORE),
+        )
+        service.push_retry_waits = ()
+        chosen = entry_id_for_gmail_message("crash-mail", 1)
+
+        with self.assertRaises(RuntimeError):
+            service.process_notification("200")
+
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(state.get("gmail_message_id:crash-mail"), f"processing:{chosen}")
+        self.assertEqual([row.entry_id for row in sheet.rows], [taken, chosen])
+        self.assertEqual(state.get(HISTORY_KEY), "100")
+
+        def appended_again(_row):
+            raise AssertionError("appended again")
+
+        service.writer = appended_again
+        service.process_notification("200")
+
+        self.assertEqual([row.entry_id for row in sheet.rows], [taken, chosen])
+        self.assertEqual(len(chosen), 6)
+        self.assertEqual(state.get("gmail_message_id:crash-mail"), "logged")
+        self.assertEqual(state.get(HISTORY_KEY), "200")
+
+    def test_a_second_copy_of_the_same_entry_id_is_removed(self):
+        mailbox = FakeMailbox()
+        mailbox.added = ["twice"]
+        mailbox.messages["twice"] = (PURCHASE_SUBJECT, FOODPANDA_BODY, ("person-a@example.com",))
+        state = MemoryState()
+        state.set(HISTORY_KEY, "100")
+        sheet = _SheetRows()
+        context = _Remembering(config_with(), ("Food",), sheet)
+
+        def write(row):
+            sheet.rows.append(row)
+            sheet.rows.append(_Row(row.entry_id))
+            return WriteOutcome(True, "logged")
+
+        service = EmailService(
+            active_settings(),
+            mailbox,
+            state,
+            context,
+            write,
+            now=lambda: datetime(2026, 10, 5, 9, 0, tzinfo=SINGAPORE),
+        )
+        service.push_retry_waits = ()
+        with self.assertLogs("getrichbot.gmail_watch", level="INFO") as logs:
+            service.process_notification("200")
+
+        self.assertEqual(len(sheet.rows), 1)
+        self.assertEqual(sheet.rows[0].entry_id, entry_id_for_gmail_message("twice", 0))
+        self.assertTrue(any("Removed 1 duplicate" in line for line in logs.output))
+        self.assertNotIn("1234", "\n".join(logs.output))
 
 
 class SummaryDebounceTests(unittest.TestCase):
@@ -299,6 +435,27 @@ class EvalHideTests(unittest.TestCase):
         probe.batch.clear()
         self.assertEqual(client._ensure_hidden_sheet("Eval Log"), 3)
         self.assertEqual(probe.batch, [])
+
+
+class _Row:
+    def __init__(self, entry_id: str):
+        self.entry_id = entry_id
+
+
+class _Remembering(Context):
+    def __init__(self, config, categories, sheet):
+        super().__init__(config, categories)
+        self.sheet = sheet
+
+    def expense_records(self):
+        return list(self.sheet.rows)
+
+    def delete_expense(self, entry_id: str) -> bool:
+        for index in range(len(self.sheet.rows) - 1, -1, -1):
+            if str(self.sheet.rows[index].entry_id).casefold() == entry_id.casefold():
+                del self.sheet.rows[index]
+                return True
+        return False
 
 
 class _SheetRows:

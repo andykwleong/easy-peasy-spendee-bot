@@ -6,7 +6,13 @@ from getrichbot import categories
 from getrichbot.categories import SHOPPING_CATEGORIES, configure_category_config
 from getrichbot.models import ExpenseRecord
 from getrichbot.dashboard_view import build_dashboard_payload
-from getrichbot.summary import build_monthly_summary_table, build_spending_summary, format_spending_summary, parse_summary_period
+from getrichbot.summary import (
+    SummaryPeriod,
+    build_monthly_summary_table,
+    build_spending_summary,
+    format_spending_summary,
+    parse_summary_period,
+)
 
 
 def record(
@@ -238,6 +244,27 @@ class TestSummary(unittest.TestCase):
         self.assertIn(["Total Expenses", "1100.00"], table)
         self.assertEqual(table[-2], ["Net P&L", "-1100.00"])
         self.assertEqual(table[-1], ["Cumulative P&L", "-1100.00"])
+
+    def test_fixed_plus_expense_is_125_on_the_sheet_the_month_tab_and_telegram(self):
+        expense = record("2026-05-10", "25.00", "Loan repayment", row_number=2)
+        fixed = record(
+            "2026-05-31",
+            "100.00",
+            "Loan repayment",
+            input_type="Fixed",
+            transaction_type="Fixed",
+            row_number=3,
+        )
+        period = SummaryPeriod(start=date(2026, 5, 1), end=date(2026, 5, 31), label="May 2026")
+        for rows in ([expense, fixed], [fixed, expense]):
+            table = build_monthly_summary_table(rows)
+            self.assertIn(["Loan repayment", "125.00"], table)
+            self.assertIn(["Total Expenses", "125.00"], table)
+            self.assertEqual(_dashboard_may_amount(rows), "125.00")
+            summary = build_spending_summary(rows, period)
+            item = next(category for category in summary.categories if category.category == "Loan repayment")
+            self.assertEqual(item.total, Decimal("125.00"))
+            self.assertIn("Loan repayment: $125.00", format_spending_summary(summary))
 
     def test_expense_in_a_fixed_category_is_added_in_either_order(self):
         expense = record("2026-05-10", "27.59", "Loan repayment", row_number=2)

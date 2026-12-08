@@ -10,7 +10,7 @@ from getrichbot.group_post import message_status_for
 from getrichbot.group_post import messages_sent_count
 from getrichbot.models import CardUsageRecord, ExpenseRecord, is_paynow_method
 from getrichbot.row_edits import edit_choices
-from getrichbot.summary import SummaryPeriod, _is_income_category, category_month_parts, is_fixed_contribution
+from getrichbot.summary import SummaryPeriod, _is_income_category, build_spending_summary
 
 ANDY_FILTER = "Andy"
 FX_FILTER = "FX"
@@ -253,12 +253,8 @@ def _previous_month_period(today: date) -> SummaryPeriod:
 
 
 def _month_snapshot(records: list[ExpenseRecord], period: SummaryPeriod) -> dict:
-    # Same rule as the sheet: the last fixed row, plus every expense, in either order.
-    totals: dict[str, Decimal] = {}
-    for (category, _month), (fixed_amount, expense_amount) in category_month_parts(records, period=period).items():
-        if category not in ALL_CATEGORIES:
-            continue
-        totals[category] = totals.get(category, Decimal("0")) + fixed_amount + expense_amount
+    summary = build_spending_summary(records, period)
+    totals = {item.category: item.total for item in summary.categories if item.category in ALL_CATEGORIES}
     income = [
         _category_amount(records, period, category, totals[category])
         for category in ALL_CATEGORIES
@@ -289,13 +285,8 @@ def _category_amount(
     category: str,
     total: Decimal,
 ) -> dict:
-    """The confirmed rows that make this cell, newest first.
-
-    Every expense is listed. Only the last fixed confirmation in each month is
-    listed, so the lines add up to the same number as the sheet.
-    """
+    """The same confirmed Raw Expenses rows that make up this cell, newest first."""
     matched: list[ExpenseRecord] = []
-    last_fixed: dict[str, ExpenseRecord] = {}
     for record in records:
         if record.status.lower() != "confirmed" or record.category != category:
             continue
@@ -305,11 +296,7 @@ def _category_amount(
             continue
         if expense_date < period.start or expense_date > period.end:
             continue
-        if is_fixed_contribution(record):
-            last_fixed[expense_date.strftime("%Y-%m")] = record
-        else:
-            matched.append(record)
-    matched.extend(last_fixed.values())
+        matched.append(record)
     matched.sort(key=lambda record: (record.expense_date, record.timestamp, record.entry_id), reverse=True)
     return {
         "category": category,

@@ -333,16 +333,12 @@ def is_fixed_contribution(record: ExpenseRecord) -> bool:
     return record.transaction_type.lower() == "fixed" or record.input_type.lower() == "fixed"
 
 
-def category_month_parts(
-    records: list[ExpenseRecord],
-    *,
-    period: SummaryPeriod | None = None,
-) -> dict[tuple[str, str], tuple[Decimal, Decimal]]:
+def category_month_parts(records: list[ExpenseRecord]) -> dict[tuple[str, str], tuple[Decimal, Decimal]]:
     """Map (category, YYYY-MM) to (fixed contribution, expense sum).
 
     The fixed contribution is the last Fixed-type row in list order. Every
-    Expense-type row is added, so the total does not depend on row order.
-    Only confirmed rows count. A period keeps rows whose date falls inside it.
+    Expense-type row is added, so a fixed amount plus an expense does not
+    depend on which row was written first. Only confirmed rows count.
     """
     fixed: dict[tuple[str, str], Decimal] = {}
     expense: dict[tuple[str, str], Decimal] = {}
@@ -352,13 +348,6 @@ def category_month_parts(
         month = _month_from_record_date(record)
         if month is None:
             continue
-        if period is not None:
-            try:
-                expense_date = date.fromisoformat(record.expense_date)
-            except ValueError:
-                continue
-            if expense_date < period.start or expense_date > period.end:
-                continue
         key = (record.category, month)
         if is_fixed_contribution(record):
             fixed[key] = record.amount

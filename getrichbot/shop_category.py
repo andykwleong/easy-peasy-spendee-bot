@@ -14,7 +14,6 @@ import re
 from dataclasses import dataclass
 
 from getrichbot.categories import ALL_CATEGORIES
-from getrichbot.categories import FIXED_CATEGORIES
 from getrichbot.categories import CATEGORY_KEYWORDS
 from getrichbot.categories import forget_shop_keyword
 from getrichbot.categories import remember_priority_keyword
@@ -385,19 +384,10 @@ def _source_name(source, chosen: bool) -> str:
     return "none"
 
 
-def _is_fixed_category_name(category: str) -> bool:
-    wanted = " ".join((category or "").split()).casefold()
-    if not wanted:
-        return False
-    return any(item.casefold() == wanted for item in FIXED_CATEGORIES)
-
-
 def remember_email_shop_correction(record, category: str, save) -> None:
     if str(getattr(record, "input_type", "")).casefold() != "email":
         return
     if not category or category not in ALL_CATEGORIES:
-        return
-    if _is_fixed_category_name(category):
         return
     keyword = shop_keyword(getattr(record, "description", ""))
     if not keyword:
@@ -423,7 +413,7 @@ def stop_shop_keyword(sheets, sheet_name: str, shop: str) -> None:
 
 
 def apply_email_shop_correction(sheets, sheet_name: str, record, category: str | None, records=None) -> None:
-    if not category or _is_fixed_category_name(category):
+    if not category:
         return
     keyword = shop_keyword(getattr(record, "description", ""))
     if (

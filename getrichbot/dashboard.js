@@ -50,7 +50,6 @@ const state = {
   monthReturnId: "",
   monthNotice: "",
   monthJump: 0,
-  fixedWarning: null,
   expenseText: "",
   expenseReplies: [],
   expenseBusy: false,
@@ -198,7 +197,6 @@ async function loginWithWidget(user) {
   state.monthReturnId = "";
   state.monthNotice = "";
   state.monthJump += 1;
-  state.fixedWarning = null;
   state.editingId = "";
   state.pendingDelete = null;
   state.deleteError = "";
@@ -233,7 +231,6 @@ async function logout() {
   state.monthReturnId = "";
   state.monthNotice = "";
   state.monthJump += 1;
-  state.fixedWarning = null;
   state.cycle = 0;
   state.view = "recent";
   state.expenseText = "";
@@ -396,7 +393,6 @@ function renderTop() {
       state.monthReturnKey = "";
       state.monthReturnId = "";
       state.monthNotice = "";
-      state.fixedWarning = null;
       state.view = id;
       render();
     });
@@ -990,30 +986,18 @@ function fieldsFor(row) {
 
 function categoryEditor(row) {
   const select = buildSelect("Category", categoryChoices(row), row.category, (value) => {
-    if (value === row.category) return;
-    state.fixedWarning = null;
-    saveEdit(row, "category", value);
+    if (value !== row.category) saveEdit(row, "category", value);
   });
-  const warning = fixedWarningBox(row);
-  if (row.kind !== "expense") {
-    if (!warning) return editField("Category", select);
-    const field = el("div", "");
-    field.append(editField("Category", select), warning);
-    return field;
-  }
+  if (row.kind !== "expense") return editField("Category", select);
   if (!expenseHasCard(row)) {
     const field = el("div", "");
     field.append(editField("Category", select));
     field.append(el("p", "claim-note", claimNote(row)));
-    if (warning) field.append(warning);
     return field;
   }
   const wrap = el("span", "edit-control");
   wrap.append(select, claimButton(row, "Claim", "claim"));
-  if (!warning) return editField("Category", wrap);
-  const field = el("div", "");
-  field.append(editField("Category", wrap), warning);
-  return field;
+  return editField("Category", wrap);
 }
 
 function backToMonthButton(row) {
@@ -1025,35 +1009,9 @@ function backToMonthButton(row) {
     state.openMonthKey = state.monthReturnKey;
     state.editingId = "";
     state.savedNote = "";
-    state.fixedWarning = null;
     render();
   });
   return back;
-}
-
-function fixedWarningBox(row) {
-  const warning = state.fixedWarning;
-  if (!warning || warning.id !== row.id) return null;
-  const box = el("div", "fixed-warning");
-  box.append(el("p", "", warning.message));
-  const actions = el("div", "tx-actions");
-  const save = el("button", "text-btn", "Save anyway");
-  save.type = "button";
-  save.addEventListener("click", () => {
-    const pending = state.fixedWarning;
-    state.fixedWarning = null;
-    if (!pending) return;
-    saveEdit(row, "category", pending.value, "", true);
-  });
-  const cancel = el("button", "text-btn", "Cancel");
-  cancel.type = "button";
-  cancel.addEventListener("click", () => {
-    state.fixedWarning = null;
-    render();
-  });
-  actions.append(save, cancel);
-  box.append(actions);
-  return box;
 }
 
 function claimButton(row, label, direction) {
@@ -1263,7 +1221,7 @@ function cardKey(owner, name) {
   return (owner || "") + "\n" + (name || "");
 }
 
-async function saveEdit(row, field, value, owner, confirmDouble) {
+async function saveEdit(row, field, value, owner) {
   const seq = ++state.loadSeq;
   state.saving = { id: row.id, field: field };
   if (field === "claim") render();
@@ -1278,7 +1236,6 @@ async function saveEdit(row, field, value, owner, confirmDouble) {
     missing: state.missingCategory
   };
   if (owner) payload.owner = owner;
-  if (confirmDouble) payload.confirm_double = true;
   const headers = { "Content-Type": "application/json" };
   if (telegramInitData() && !state.loggedOut) headers["X-Telegram-Init-Data"] = telegramInitData();
   try {
@@ -1292,17 +1249,10 @@ async function saveEdit(row, field, value, owner, confirmDouble) {
     if (seq !== state.loadSeq) return;
     state.saving = null;
     if (!response.ok || !body.ok) {
-      if (body.error === "fixed_double") {
-        state.fixedWarning = { id: row.id, value: value, message: body.message || "" };
-        state.savedNote = "";
-        render();
-        return;
-      }
       state.savedNote = body.message || ERROR_TEXT.sheet;
       render();
       return;
     }
-    state.fixedWarning = null;
     state.payload = body;
     state.savedNote = body.message || "Saved.";
     render();
@@ -1672,7 +1622,6 @@ async function openMonthTransaction(entry, month) {
   state.monthReturnId = row.id;
   state.editingId = row.id;
   state.savedNote = "";
-  state.fixedWarning = null;
   state.monthNotice = "";
   render();
   const card = document.getElementById("tx-" + row.id);

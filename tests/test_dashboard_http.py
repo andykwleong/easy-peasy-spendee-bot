@@ -2276,31 +2276,11 @@ class FixedCategoryOnExpenseTests(unittest.TestCase):
                 "value": "Fixed - Sample",
             }
 
-            warned_status, _, warned_body = app.handle(
-                "POST",
-                "/api/dashboard/edit",
-                signed,
-                json.dumps(body).encode(),
-                secure=True,
-            )
-            warned = body_json(warned_body)
-            self.assertEqual(warned_status, 409)
-            self.assertEqual(warned["error"], "fixed_double")
-            self.assertEqual(
-                warned["message"],
-                "This month already has a fixed Fixed - Sample row. Saving will count it twice.",
-            )
-            self.assertEqual(sheets.writes, [])
-            self.assertEqual(sheets.keywords, [])
-            untouched = next(row for row in sheets.records if row.entry_id == "aa1001")
-            self.assertEqual(untouched.category, "Food")
-            self.assertEqual(untouched.transaction_type, "Expense")
-
             saved_status, _, saved_body = app.handle(
                 "POST",
                 "/api/dashboard/edit",
                 signed,
-                json.dumps({**body, "confirm_double": True}).encode(),
+                json.dumps(body).encode(),
                 secure=True,
             )
             self.assertEqual(saved_status, 200)
@@ -2308,7 +2288,7 @@ class FixedCategoryOnExpenseTests(unittest.TestCase):
             self.assertEqual(saved.category, "Fixed - Sample")
             self.assertEqual(saved.transaction_type, "Expense")
             self.assertEqual(saved.input_type, "Email")
-            self.assertEqual(sheets.keywords, [])
+            self.assertEqual(sheets.keywords, [("Category Keywords", "sample cafe", "Fixed - Sample")])
             shown = next(item for item in body_json(saved_body)["recent"] if item["id"] == "aa1001")
             self.assertEqual(shown["kind"], "expense")
             self.assertEqual(shown["category"], "Fixed - Sample")

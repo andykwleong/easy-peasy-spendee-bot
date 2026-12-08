@@ -990,7 +990,7 @@ class EmailService:
             entry_id=entry_id,
         )
         if already:
-            self._drop_later_copies(entry_id)
+            self._drop_later_copies(row)
             self.state.set(_message_key(message_id), "logged")
             self._store_shop_choices(row, decision)
             return email_logged_text(row)
@@ -1002,7 +1002,7 @@ class EmailService:
             raise
         started = _log_mail_step(message_id, "append", started)
         if outcome.logged:
-            self._drop_later_copies(entry_id)
+            self._drop_later_copies(row)
         self.state.set(_message_key(message_id), "logged" if outcome.logged else "asked")
         _log_mail_step(message_id, "mark", started)
         started = time.perf_counter()
@@ -1086,14 +1086,21 @@ class EmailService:
         ]
         return found, True
 
-    def _drop_later_copies(self, entry_id: str) -> None:
-        """If a deploy wrote the same entry id twice, keep the first row."""
-        deleter = getattr(self.context, "delete_expense", None)
+    def _drop_later_copies(self, row: ExpenseRow) -> None:
+        """If a deploy wrote the same entry id twice, keep the first row.
+
+        The delete itself reads again and refuses to remove the earliest row.
+        If that still leaves no row, this writes the kept row once more.
+        """
+        entry_id = row.entry_id
+        deleter = getattr(self.context, "delete_later_duplicate", None)
         removed = 0
+        saw_rows = False
         while removed < 5:
             found, readable = self._records_for_entry(entry_id)
             if not readable or len(found) <= 1:
                 break
+            saw_rows = True
             if deleter is None:
                 LOGGER.error(
                     "Gmail entry %s was written %s times and the extra rows could not be removed.",
@@ -1108,12 +1115,20 @@ class EmailService:
                 LOGGER.exception("Could not remove a duplicate email row %s.", entry_id)
                 return
             removed += 1
-        if removed:
+        found, readable = self._records_for_entry(entry_id)
+        if removed and found:
             LOGGER.info(
                 "Removed %s duplicate email row(s) for entry %s. The first row was kept.",
                 removed,
                 entry_id,
             )
+        if not readable or found or not (saw_rows or removed):
+            return
+        LOGGER.error("Gmail entry %s had no row left after cleanup. Writing it again.", entry_id)
+        appender = getattr(self.context, "append_expense", None)
+        if appender is None:
+            raise RuntimeError("Could not write the email row again after cleanup.")
+        appender(row)
 
     def _store_shop_choices(self, row: ExpenseRow, decision: EmailDecision) -> None:
         if not decision.shop_choices:
@@ -1814,6 +1829,14 @@ class BotEmailContext:
         if deleted:
             self.bot._refresh_monthly_summary()
         return deleted
+
+    def delete_later_duplicate(self, entry_id: str) -> bool:
+        return bool(
+            self.bot.sheets.delete_later_duplicate(self.bot.settings.raw_expenses_sheet, entry_id)
+        )
+
+    def append_expense(self, row: ExpenseRow) -> None:
+        self.bot.sheets.append_expense(self.bot.settings.raw_expenses_sheet, row)
 
     def remember_category(self, keyword: str, category: str) -> None:
         settings = self.bot.settings

@@ -18,6 +18,7 @@ from getrichbot.gmail_watch import PUSH_RETRY_WAITS_SECONDS
 from getrichbot.gmail_watch import EmailService
 from getrichbot.gmail_watch import WriteOutcome
 from getrichbot.gmail_watch import entry_id_for_gmail_message
+from getrichbot.models import ExpenseRow
 from getrichbot.sheets import SheetsClient
 from test_email_duplicate import Settings
 from test_email_duplicate import email_row
@@ -349,6 +350,42 @@ class CollisionTests(unittest.TestCase):
         self.assertTrue(any("Removed 1 duplicate" in line for line in logs.output))
         self.assertNotIn("1234", "\n".join(logs.output))
 
+    def test_two_cleanups_on_one_sheet_leave_the_first_row(self):
+        entry_id = "abc123"
+        shared = _CellSheet([[entry_id, "first"], [entry_id, "second"]])
+        client = SheetsClient("sheet-id")
+        client.service = _SheetApi(shared)
+        kept = email_row(entry_id)
+        services = [
+            _cleanup_service(_SheetContext(client, shared), MemoryState()),
+            _cleanup_service(_SheetContext(client, shared), MemoryState()),
+        ]
+
+        services[0]._drop_later_copies(kept)
+        services[1]._drop_later_copies(kept)
+
+        matches = [row for row in shared.rows if row[0] == entry_id]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0][1], "first")
+
+    def test_cleanup_writes_the_row_again_when_none_remain(self):
+        entry_id = "abc123"
+        sheet = _SheetRows()
+        sheet.rows.append(_Row(entry_id))
+        sheet.rows.append(_Row(entry_id))
+        context = _Remembering(config_with(), ("Food",), sheet)
+
+        def wipe(wanted: str) -> bool:
+            sheet.rows[:] = [row for row in sheet.rows if str(row.entry_id).casefold() != wanted.casefold()]
+            return True
+
+        context.delete_later_duplicate = wipe
+        service = _cleanup_service(context, MemoryState())
+        kept = email_row(entry_id)
+        service._drop_later_copies(kept)
+
+        self.assertEqual([row.entry_id for row in sheet.rows], [entry_id])
+
 
 class SummaryDebounceTests(unittest.TestCase):
     def test_a_burst_of_emails_rebuilds_the_monthly_summary_once(self):
@@ -450,12 +487,19 @@ class _Remembering(Context):
     def expense_records(self):
         return list(self.sheet.rows)
 
-    def delete_expense(self, entry_id: str) -> bool:
-        for index in range(len(self.sheet.rows) - 1, -1, -1):
-            if str(self.sheet.rows[index].entry_id).casefold() == entry_id.casefold():
-                del self.sheet.rows[index]
-                return True
-        return False
+    def delete_later_duplicate(self, entry_id: str) -> bool:
+        matches = [
+            index
+            for index, row in enumerate(self.sheet.rows)
+            if str(row.entry_id).casefold() == entry_id.casefold()
+        ]
+        if len(matches) < 2:
+            return False
+        del self.sheet.rows[matches[-1]]
+        return True
+
+    def append_expense(self, row) -> None:
+        self.sheet.rows.append(row)
 
 
 class _SheetRows:
@@ -518,3 +562,79 @@ def _body() -> bytes:
         json.dumps({"emailAddress": "mailbox@example.com", "historyId": "200"}).encode()
     ).decode()
     return json.dumps({"message": {"data": encoded, "messageId": "1"}}).encode()
+
+
+def _cleanup_service(context, state: MemoryState) -> EmailService:
+    service = EmailService(
+        active_settings(),
+        FakeMailbox(),
+        state,
+        context,
+        lambda row: WriteOutcome(True, "logged"),
+        now=lambda: datetime(2026, 10, 5, 9, 0, tzinfo=SINGAPORE),
+    )
+    service.push_retry_waits = ()
+    return service
+
+
+class _CellSheet:
+    def __init__(self, rows: list[list[str]]):
+        self.rows = rows
+
+
+class _SheetValues:
+    def __init__(self, sheet: _CellSheet):
+        self.sheet = sheet
+
+    def get(self, **_kwargs):
+        def run():
+            return {"values": [list(row) for row in self.sheet.rows]}
+
+        return _Exec(run)
+
+
+class _SheetSpreadsheets:
+    def __init__(self, sheet: _CellSheet):
+        self.sheet = sheet
+        self._values = _SheetValues(sheet)
+
+    def values(self):
+        return self._values
+
+    def get(self, **_kwargs):
+        def run():
+            return {"sheets": [{"properties": {"title": "Raw Expenses", "sheetId": 7}}]}
+
+        return _Exec(run)
+
+    def batchUpdate(self, **kwargs):
+        def run():
+            for request in kwargs["body"]["requests"]:
+                start = request["deleteDimension"]["range"]["startIndex"]
+                del self.sheet.rows[start - 1]
+            return {}
+
+        return _Exec(run)
+
+
+class _SheetApi:
+    def __init__(self, sheet: _CellSheet):
+        self._spreadsheets = _SheetSpreadsheets(sheet)
+
+    def spreadsheets(self):
+        return self._spreadsheets
+
+
+class _SheetContext:
+    def __init__(self, client: SheetsClient, sheet: _CellSheet):
+        self.client = client
+        self.sheet = sheet
+
+    def expense_records(self):
+        return [_Row(row[0]) for row in self.sheet.rows]
+
+    def delete_later_duplicate(self, entry_id: str) -> bool:
+        return bool(self.client.delete_later_duplicate("Raw Expenses", entry_id))
+
+    def append_expense(self, row: ExpenseRow) -> None:
+        self.sheet.rows.append([row.entry_id, "restored"])

@@ -446,6 +446,23 @@ class SheetsClient:
             return record
         return None
 
+    def delete_later_duplicate(self, sheet_name: str, entry_id: str) -> bool:
+        """Delete one later copy of an entry id. Never delete the earliest row.
+
+        The read and the decision happen in this call. If fewer than two rows
+        still have that id, nothing is deleted.
+        """
+        result = self._service().spreadsheets().values().get(
+            spreadsheetId=self.sheet_id,
+            range=f"{sheet_name}!A2:Q",
+        ).execute()
+        index = later_duplicate_index(result.get("values", []), entry_id)
+        if index is None:
+            return False
+        # Data starts on sheet row 2. Index 0 is the earliest data row.
+        self._delete_sheet_row(sheet_name, index + 2)
+        return True
+
     def delete_entry_by_id(self, sheet_name: str, entry_id: str, logged_by: str | None = None) -> bool:
         result = self._service().spreadsheets().values().get(
             spreadsheetId=self.sheet_id,
@@ -954,6 +971,26 @@ def keyword_upsert_actions(
     if not matches:
         return [("append", 0, [cleaned, category, "Priority", "TRUE"])]
     return [("update", row_number, [category, "Priority"]) for row_number in matches]
+
+
+def later_duplicate_index(rows: list, entry_id: str) -> int | None:
+    """Index of a later row with this id, or None when it must not be deleted.
+
+    None means there are fewer than two matches. The returned index is never
+    the earliest match.
+    """
+    wanted = (entry_id or "").strip().casefold()
+    if not wanted:
+        return None
+    matches: list[int] = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, (list, tuple)) or not row:
+            continue
+        if str(row[0]).strip().casefold() == wanted:
+            matches.append(index)
+    if len(matches) < 2:
+        return None
+    return matches[-1]
 
 
 def _cell(row: list[str], index: int) -> str:

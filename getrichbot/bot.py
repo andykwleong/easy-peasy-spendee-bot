@@ -2415,6 +2415,7 @@ class FinanceBot:
         month_date,
         fixed_items: list[dict[str, str | Decimal]] | None,
     ) -> dict[str, dict[str, Decimal]]:
+        """Reviewed fixed amounts only. Expense rows in that category are added on top."""
         if month_date is None or not fixed_items:
             return {}
         month = month_date.strftime("%Y-%m")

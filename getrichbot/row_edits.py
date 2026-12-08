@@ -386,11 +386,12 @@ def fixed_confirmation_in_month(
     expense_date: str,
     entry_id: str = "",
 ) -> bool:
-    """True when this month already has a confirmed fixed row for the same category.
+    """True when this month already has a fixed row for the same category.
 
-    A fixed confirmation is a row whose type or input is Fixed. An ordinary
-    expense that happens to use the same category name does not count. The row
-    being edited is skipped so it is not treated as its own confirmation.
+    A fixed confirmation is a row whose type or input is Fixed, whether it is
+    confirmed or still pending. An ordinary expense that happens to use the
+    same category name does not count. The row being edited is skipped so it
+    is not treated as its own confirmation.
     """
     month = _year_month(expense_date)
     wanted = " ".join((category or "").split()).casefold()
@@ -400,7 +401,7 @@ def fixed_confirmation_in_month(
     for record in records:
         if skip and record.entry_id.casefold() == skip:
             continue
-        if record.status.casefold() != "confirmed":
+        if record.status.casefold() not in {"confirmed", "pending"}:
             continue
         if " ".join((record.category or "").split()).casefold() != wanted:
             continue

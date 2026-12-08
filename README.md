@@ -643,9 +643,9 @@ If Railway is running and `TELEGRAM_CHAT_ID` is set:
 - On the 1st of each month at 9am Singapore time, the bot refreshes `Monthly Summary` and sends the previous month's final summary.
 - The bot logs every active row shown in the fixed expenses review.
 - Before writing fixed expenses for a month, the bot removes existing confirmed fixed rows for that same month, then writes the reviewed fixed rows again. This keeps the fixed audit trail clean.
-- Fixed expense confirmation writes the reviewed fixed amounts directly into the matching month column in `Monthly Summary`.
-- If the month column already exists, the reviewed fixed category values are replaced for that month.
-- Fixed expenses are not handled with duplicate prompts. In `Monthly Summary`, the latest confirmed fixed value for a category/month is used instead of summing repeated fixed rows.
+- Fixed expense confirmation writes the reviewed fixed amounts into the matching month column in `Monthly Summary`.
+- If the month column already exists, the reviewed amount replaces the Fixed rows for that category. An ordinary expense that uses the same category is added on top, whichever row was written first. The Month page shows that same total.
+- Fixed expenses are not handled with duplicate prompts. Repeated fixed rows for one category and month do not add together. The latest confirmed fixed amount is the one that counts, and expenses in that category are added to it.
 - When someone uses a card that has a Limit Amount, the household chat can get a note that tags that card's owner. The totals match `card summary`, including claimable card spend. Summary colours stay the same. Green is under 60%, yellow is 60% to 79%, orange is 80% to 94%, and red is 95% or more. The note is separate from those colours, and the dashboard does not show it. A card with no limit, or a blank Limit Amount, stays quiet.
 - The first time that card reaches 90% in its cycle, and it is still under 100%, the note says the card is at that percent of its limit and how much is used. An example is `Sample Visa is at 90% of its $100.00 limit. $90.00 is used in this cycle.` The real card name, percent, and amounts are used.
 - After that first note, every later use of the same card sends again while the card is above 90% and under 100%. That note includes the current percent and both amounts, such as `Sample Visa is at 95% of its limit. $95.00 of $100.00 is used in this cycle.`

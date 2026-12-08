@@ -328,6 +328,46 @@ def build_spending_summary(records: list[ExpenseRecord], period: SummaryPeriod) 
     )
 
 
+def is_fixed_contribution(record: ExpenseRecord) -> bool:
+    """A fixed confirmation row. An expense that uses a fixed category name is not one."""
+    return record.transaction_type.lower() == "fixed" or record.input_type.lower() == "fixed"
+
+
+def category_month_parts(
+    records: list[ExpenseRecord],
+    *,
+    period: SummaryPeriod | None = None,
+) -> dict[tuple[str, str], tuple[Decimal, Decimal]]:
+    """Map (category, YYYY-MM) to (fixed contribution, expense sum).
+
+    The fixed contribution is the last Fixed-type row in list order. Every
+    Expense-type row is added, so the total does not depend on row order.
+    Only confirmed rows count. A period keeps rows whose date falls inside it.
+    """
+    fixed: dict[tuple[str, str], Decimal] = {}
+    expense: dict[tuple[str, str], Decimal] = {}
+    for record in records:
+        if record.status.lower() != "confirmed":
+            continue
+        month = _month_from_record_date(record)
+        if month is None:
+            continue
+        if period is not None:
+            try:
+                expense_date = date.fromisoformat(record.expense_date)
+            except ValueError:
+                continue
+            if expense_date < period.start or expense_date > period.end:
+                continue
+        key = (record.category, month)
+        if is_fixed_contribution(record):
+            fixed[key] = record.amount
+        else:
+            expense[key] = expense.get(key, Decimal("0")) + record.amount
+    keys = set(fixed) | set(expense)
+    return {key: (fixed.get(key, Decimal("0")), expense.get(key, Decimal("0"))) for key in keys}
+
+
 def build_monthly_summary_table(
     records: list[ExpenseRecord],
     include_month: str | None = None,
@@ -347,16 +387,7 @@ def build_monthly_summary_table(
     expense_categories = [category for category in ALL_CATEGORIES if not _is_income_category(category)]
     categories = [*income_categories, *expense_categories]
     category_months: dict[str, dict[str, Decimal]] = {category: {} for category in categories}
-
-    for record in records:
-        record_month = _month_from_record_date(record)
-        if record.status.lower() != "confirmed" or record.category not in category_months or record_month not in months:
-            continue
-        if record.transaction_type.lower() == "fixed" or record.input_type.lower() == "fixed":
-            category_months[record.category][record_month] = record.amount
-            continue
-        category_total = category_months[record.category].get(record_month, Decimal("0")) + record.amount
-        category_months[record.category][record_month] = category_total
+    parts = category_month_parts(records)
 
     for month, month_values in fixed_overrides.items():
         if month not in months:
@@ -365,7 +396,13 @@ def build_monthly_summary_table(
             if category not in category_months:
                 category_months[category] = {}
                 categories.append(category)
-            category_months[category][month] = amount
+            expense_amount = parts.get((category, month), (Decimal("0"), Decimal("0")))[1]
+            parts[(category, month)] = (amount, expense_amount)
+
+    for (category, month), (fixed_amount, expense_amount) in parts.items():
+        if category not in category_months or month not in months:
+            continue
+        category_months[category][month] = fixed_amount + expense_amount
 
     for category in income_categories:
         rows.append([category, *[_format_optional_amount(category_months[category].get(month)) for month in months]])

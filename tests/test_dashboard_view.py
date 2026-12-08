@@ -1064,6 +1064,8 @@ class MonthTapScriptTests(unittest.TestCase):
         self.assertIn('state.scope = "both"', opened)
         self.assertIn('state.recentQuery = ""', opened)
         self.assertIn("state.missingCategory = false", opened)
+        self.assertIn("jump !== state.monthJump", opened)
+        self.assertIn('", " + monthDateLine(entry) + ", " + money(entry.amount)', script)
         node = shutil.which("node")
         if node is None:
             self.assertIn("row.id === entryId", fn)

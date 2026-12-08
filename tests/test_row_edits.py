@@ -302,6 +302,10 @@ class PlanEditTests(unittest.TestCase):
             self.assertFalse(fixed_confirmation_in_month([fixed], "Fixed - Sample", "2026-09-20", "fx9001"))
             self.assertFalse(fixed_confirmation_in_month([other_month], "Fixed - Sample", "2026-09-20", "aa1001"))
             self.assertFalse(fixed_confirmation_in_month([ordinary], "Fixed - Sample", "2026-09-20", "aa1001"))
+            pending = _sample_record("fx7001", "Fixed", "Fixed - Sample", "2026-09-30", status="Pending")
+            self.assertTrue(fixed_confirmation_in_month([pending], "Fixed - Sample", "2026-09-20", "aa1001"))
+            dropped = _sample_record("fx6001", "Fixed", "Fixed - Sample", "2026-09-30", status="Deleted")
+            self.assertFalse(fixed_confirmation_in_month([dropped], "Fixed - Sample", "2026-09-20", "aa1001"))
             self.assertEqual(
                 fixed_double_count_message("Fixed - Sample"),
                 "This month already has a fixed Fixed - Sample row. Saving will count it twice.",
@@ -633,7 +637,13 @@ def updated_rows(sheets):
     return [item["row_number"] for item in sheets.updated]
 
 
-def _sample_record(entry_id: str, transaction_type: str, category: str, expense_date: str) -> ExpenseRecord:
+def _sample_record(
+    entry_id: str,
+    transaction_type: str,
+    category: str,
+    expense_date: str,
+    status: str = "Confirmed",
+) -> ExpenseRecord:
     return ExpenseRecord(
         row_number=2,
         entry_id=entry_id,
@@ -646,7 +656,7 @@ def _sample_record(entry_id: str, transaction_type: str, category: str, expense_
         category=category,
         description="Sample",
         input_type="Fixed" if transaction_type == "Fixed" else "text",
-        status="Confirmed",
+        status=status,
         transaction_type=transaction_type,
     )
 

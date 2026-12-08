@@ -49,6 +49,7 @@ const state = {
   monthReturnKey: "",
   monthReturnId: "",
   monthNotice: "",
+  monthJump: 0,
   fixedWarning: null,
   expenseText: "",
   expenseReplies: [],
@@ -196,6 +197,7 @@ async function loginWithWidget(user) {
   state.monthReturnKey = "";
   state.monthReturnId = "";
   state.monthNotice = "";
+  state.monthJump += 1;
   state.fixedWarning = null;
   state.editingId = "";
   state.pendingDelete = null;
@@ -230,6 +232,7 @@ async function logout() {
   state.monthReturnKey = "";
   state.monthReturnId = "";
   state.monthNotice = "";
+  state.monthJump += 1;
   state.fixedWarning = null;
   state.cycle = 0;
   state.view = "recent";
@@ -389,6 +392,7 @@ function renderTop() {
     button.addEventListener("click", () => {
       if (id !== "cards") state.openCardKey = "";
       if (id !== "month") state.openMonthKey = "";
+      state.monthJump += 1;
       state.monthReturnKey = "";
       state.monthReturnId = "";
       state.monthNotice = "";
@@ -1589,7 +1593,7 @@ function renderMonthTransactions(item, month) {
     const line = el("button", "card-tx-row month-tx");
     line.type = "button";
     const shopName = entry.shop || "No description";
-    line.setAttribute("aria-label", shopName);
+    line.setAttribute("aria-label", shopName + ", " + monthDateLine(entry) + ", " + money(entry.amount));
     const shop = el("div", "card-tx-shop");
     shop.append(el("div", "merchant", shopName));
     shop.append(el("div", "tx-date", monthDateLine(entry)));
@@ -1615,6 +1619,7 @@ function monthTapRow(recent, entryId) {
 }
 
 async function openMonthTransaction(entry, month) {
+  const jump = ++state.monthJump;
   const entryId = entry && entry.id ? String(entry.id) : "";
   const returnKey = state.openMonthKey;
   if (!entryId) {
@@ -1638,6 +1643,7 @@ async function openMonthTransaction(entry, month) {
   state.missingCategory = false;
   if (needsLoad) {
     const ok = await loadDashboard();
+    if (jump !== state.monthJump) return;
     if (!ok || !state.payload) {
       state.view = "month";
       state.openMonthKey = returnKey;
@@ -1647,6 +1653,7 @@ async function openMonthTransaction(entry, month) {
       return;
     }
   }
+  if (jump !== state.monthJump) return;
   const recent = state.payload && state.payload.recent ? state.payload.recent : [];
   const row = monthTapRow(recent, entryId);
   if (!row) {

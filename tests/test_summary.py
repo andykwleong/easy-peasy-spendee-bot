@@ -5,6 +5,7 @@ from decimal import Decimal
 from getrichbot import categories
 from getrichbot.categories import SHOPPING_CATEGORIES, configure_category_config
 from getrichbot.models import ExpenseRecord
+from getrichbot.dashboard_view import build_dashboard_payload
 from getrichbot.summary import build_monthly_summary_table, build_spending_summary, format_spending_summary, parse_summary_period
 
 
@@ -32,6 +33,20 @@ def record(
         status=status,
         transaction_type=transaction_type,
     )
+
+
+def _dashboard_may_amount(records: list[ExpenseRecord]) -> str:
+    payload = build_dashboard_payload(
+        viewer_label="Alex",
+        scope="both",
+        records=records,
+        card_usage=[],
+        payment_config=None,
+        today=date(2026, 6, 15),
+        household_labels=("Alex", "Sam"),
+    )
+    may = payload["months"][0]
+    return next(item["amount"] for item in may["expenses"] if item["category"] == "Loan repayment")
 
 
 def record_with_month(expense_date: str, month: str, amount: str, category: str) -> ExpenseRecord:
@@ -223,6 +238,42 @@ class TestSummary(unittest.TestCase):
         self.assertIn(["Total Expenses", "1100.00"], table)
         self.assertEqual(table[-2], ["Net P&L", "-1100.00"])
         self.assertEqual(table[-1], ["Cumulative P&L", "-1100.00"])
+
+    def test_expense_in_a_fixed_category_is_added_in_either_order(self):
+        expense = record("2026-05-10", "27.59", "Loan repayment", row_number=2)
+        fixed = record(
+            "2026-05-31",
+            "100.00",
+            "Loan repayment",
+            input_type="Fixed",
+            transaction_type="Fixed",
+            row_number=3,
+        )
+        for rows in ([expense, fixed], [fixed, expense]):
+            table = build_monthly_summary_table(rows)
+            self.assertIn(["Loan repayment", "127.59"], table)
+            self.assertIn(["Total Expenses", "127.59"], table)
+            self.assertEqual(table[-2], ["Net P&L", "-127.59"])
+            self.assertEqual(_dashboard_may_amount(rows), "127.59")
+
+    def test_confirm_fixed_override_keeps_the_expense_on_top(self):
+        expense = record("2026-05-10", "27.59", "Loan repayment", row_number=2)
+        fixed = record(
+            "2026-05-31",
+            "920",
+            "Loan repayment",
+            input_type="Fixed",
+            transaction_type="Fixed",
+            row_number=4,
+        )
+        for rows in ([expense, fixed], [fixed, expense]):
+            table = build_monthly_summary_table(
+                rows,
+                fixed_overrides={"2026-05": {"Loan repayment": Decimal("100.00")}},
+            )
+            self.assertIn(["Loan repayment", "127.59"], table)
+            self.assertIn(["Total Expenses", "127.59"], table)
+            self.assertEqual(table[-2], ["Net P&L", "-127.59"])
 
     def test_monthly_summary_fixed_override_replaces_configured_raw_fixed_value(self):
         table = build_monthly_summary_table(

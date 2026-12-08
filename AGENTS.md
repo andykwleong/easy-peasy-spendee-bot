@@ -47,7 +47,7 @@ This file contains project-specific instructions for coding agents working on Ge
 - The fixed review list is the source for confirmation: if an active fixed expense row is shown, it should be inserted into `Raw Expenses` and written directly into `Monthly Summary`.
 - Do not use duplicate prompts or duplicate skips for fixed expenses. Fixed expenses are monthly setup values with unique fixed categories.
 - Before writing fixed rows for a confirmed month, delete existing confirmed fixed rows for that same month so the fixed audit trail stays clean.
-- In `Monthly Summary`, fixed category/month values should be replaced by the latest confirmed fixed review amount, not summed as duplicate fixed rows.
+- In `Monthly Summary`, the latest confirmed fixed review amount replaces only the Fixed-type rows for that category and month. It is not summed with older fixed rows. Expense rows that use the same category are always added on top, in either row order. The Month tab uses that same total.
 - Income categories should start with `Income -`; this prefix is used to separate income from expenses in summaries.
 - Income is not person-specific. The sender may still be recorded in `Logged By`, but P&L totals do not split income by sender.
 - A typed generic income entry with a clear amount/date but no specific income category should show buttons for active `Income -` categories. The submitting user can tap one to log immediately; other users must not be allowed to choose it.

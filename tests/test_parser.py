@@ -7,57 +7,127 @@ from getrichbot.categories import CATEGORY_ALIASES, SHOPPING_CATEGORIES, configu
 from getrichbot.parser import extract_standalone_date, parse_expense, parse_expenses
 
 
+def _category_snapshot() -> dict:
+    return {
+        "variable_categories": list(categories.VARIABLE_CATEGORIES),
+        "fixed_categories": list(categories.FIXED_CATEGORIES),
+        "category_keywords": {key: list(value) for key, value in categories.CATEGORY_KEYWORDS.items()},
+        "priority_keywords": [
+            {"category": category, "keywords": list(keywords)}
+            for category, keywords in categories.BILL_PRIORITY_KEYWORDS
+        ],
+        "shopping_keywords": list(categories.SHOPPING_KEYWORDS),
+        "shopping_categories": dict(categories.SHOPPING_CATEGORIES),
+        "category_aliases": dict(categories.CATEGORY_ALIASES),
+        "source": "test",
+    }
+
+
+def _with_sample_categories(base: dict) -> dict:
+    variable_categories = list(base["variable_categories"])
+    for category in ("Bills (Electricity)", "Shopping - Me", "Shopping - My wife"):
+        if category not in variable_categories:
+            variable_categories.append(category)
+
+    category_keywords = {key: list(value) for key, value in base["category_keywords"].items()}
+    food_keywords = list(category_keywords.get("Food", []))
+    if "snacks" not in food_keywords:
+        food_keywords.append("snacks")
+    category_keywords["Food"] = food_keywords
+    grocery_keywords = list(category_keywords.get("Groceries", []))
+    if "ntuc" not in grocery_keywords:
+        grocery_keywords.append("ntuc")
+    category_keywords["Groceries"] = grocery_keywords
+
+    shopping_keywords = list(base["shopping_keywords"])
+    if "uniqlo" not in shopping_keywords:
+        shopping_keywords.append("uniqlo")
+
+    electricity_words = {"electricity", "electricity bill", "electricity bills"}
+    priority_keywords = []
+    for item in base["priority_keywords"]:
+        kept = [word for word in item["keywords"] if word.casefold() not in electricity_words]
+        if kept:
+            priority_keywords.append({"category": item["category"], "keywords": kept})
+    priority_keywords.insert(
+        0,
+        {"category": "Bills (Electricity)", "keywords": ["electricity bills", "electricity bill", "electricity"]},
+    )
+
+    category_aliases = dict(base["category_aliases"])
+    category_aliases["electricity"] = "Bills (Electricity)"
+    category_aliases["electricity bill"] = "Bills (Electricity)"
+    category_aliases["electricity bills"] = "Bills (Electricity)"
+
+    return {
+        **base,
+        "variable_categories": variable_categories,
+        "category_keywords": category_keywords,
+        "priority_keywords": priority_keywords,
+        "shopping_keywords": shopping_keywords,
+        "shopping_categories": {"me": "Shopping - Me", "wife": "Shopping - My wife"},
+        "category_aliases": category_aliases,
+        "source": "test",
+    }
+
+
+def _parser_category_config(base: dict) -> dict:
+    config = _with_sample_categories(base)
+    variable_categories = list(config["variable_categories"])
+    for category in ("Income - A", "Income - FX", "Income - Misc"):
+        if category not in variable_categories:
+            variable_categories.append(category)
+
+    category_keywords = {key: list(value) for key, value in config["category_keywords"].items()}
+    food_keywords = list(category_keywords.get("Food", []))
+    if "durian" not in food_keywords:
+        food_keywords.append("durian")
+    category_keywords["Food"] = food_keywords
+    extra_keywords = {
+        "Income - A": ["income a", "salary a"],
+        "Income - FX": ["income fx", "salary fx"],
+        "Income - Misc": ["dividend", "dividends", "sale proceed", "sales proceeds", "interest", "bonus"],
+    }
+    for category, words in extra_keywords.items():
+        existing = list(category_keywords.get(category, []))
+        for word in words:
+            if word not in existing:
+                existing.append(word)
+        category_keywords[category] = existing
+
+    category_aliases = dict(config["category_aliases"])
+    category_aliases.update(
+        {
+            "income a": "Income - A",
+            "salary a": "Income - A",
+            "income fx": "Income - FX",
+            "salary fx": "Income - FX",
+            "dividend": "Income - Misc",
+            "dividends": "Income - Misc",
+            "sale proceed": "Income - Misc",
+            "sales proceeds": "Income - Misc",
+            "interest": "Income - Misc",
+            "bonus": "Income - Misc",
+        }
+    )
+    return {
+        **config,
+        "variable_categories": variable_categories,
+        "category_keywords": category_keywords,
+        "category_aliases": category_aliases,
+    }
+
+
 class TestParser(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original_config = {
-            "variable_categories": list(categories.VARIABLE_CATEGORIES),
-            "fixed_categories": list(categories.FIXED_CATEGORIES),
-            "category_keywords": {key: list(value) for key, value in categories.CATEGORY_KEYWORDS.items()},
-            "priority_keywords": [
-                {"category": category, "keywords": list(keywords)}
-                for category, keywords in categories.BILL_PRIORITY_KEYWORDS
-            ],
-            "shopping_keywords": list(categories.SHOPPING_KEYWORDS),
-            "shopping_categories": dict(categories.SHOPPING_CATEGORIES),
-            "category_aliases": dict(categories.CATEGORY_ALIASES),
-        }
-        test_config = {
-            **cls.original_config,
-            "variable_categories": [
-                *cls.original_config["variable_categories"],
-                *[
-                    category
-                    for category in ["Income - A", "Income - FX", "Income - Misc"]
-                    if category not in cls.original_config["variable_categories"]
-                ],
-            ],
-            "category_keywords": {
-                **cls.original_config["category_keywords"],
-                "Food": [*cls.original_config["category_keywords"].get("Food", []), "durian"],
-                "Income - A": ["income a", "salary a"],
-                "Income - FX": ["income fx", "salary fx"],
-                "Income - Misc": ["dividend", "dividends", "sale proceed", "sales proceeds", "interest", "bonus"],
-            },
-            "category_aliases": {
-                **cls.original_config["category_aliases"],
-                "income a": "Income - A",
-                "salary a": "Income - A",
-                "income fx": "Income - FX",
-                "salary fx": "Income - FX",
-                "dividend": "Income - Misc",
-                "dividends": "Income - Misc",
-                "sale proceed": "Income - Misc",
-                "sales proceeds": "Income - Misc",
-                "interest": "Income - Misc",
-                "bonus": "Income - Misc",
-            },
-        }
-        configure_category_config(test_config)
+        cls.original_config = _category_snapshot()
 
-    @classmethod
-    def tearDownClass(cls):
-        configure_category_config(cls.original_config)
+    def setUp(self):
+        configure_category_config(_parser_category_config(self.original_config))
+
+    def tearDown(self):
+        configure_category_config(self.original_config)
 
     def test_parse_food_expense(self):
         draft = parse_expense("dinner 60", "Me", "Me", "My wife")

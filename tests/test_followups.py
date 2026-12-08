@@ -173,39 +173,84 @@ def record() -> ExpenseRecord:
     )
 
 
+def _category_snapshot() -> dict:
+    return {
+        "variable_categories": list(categories.VARIABLE_CATEGORIES),
+        "fixed_categories": list(categories.FIXED_CATEGORIES),
+        "category_keywords": {key: list(value) for key, value in categories.CATEGORY_KEYWORDS.items()},
+        "priority_keywords": [
+            {"category": category, "keywords": list(keywords)}
+            for category, keywords in categories.BILL_PRIORITY_KEYWORDS
+        ],
+        "shopping_keywords": list(categories.SHOPPING_KEYWORDS),
+        "shopping_categories": dict(categories.SHOPPING_CATEGORIES),
+        "category_aliases": dict(categories.CATEGORY_ALIASES),
+        "source": "test",
+    }
+
+
+def _with_sample_categories(base: dict) -> dict:
+    variable_categories = list(base["variable_categories"])
+    for category in ("Bills (Electricity)", "Shopping - Me", "Shopping - My wife"):
+        if category not in variable_categories:
+            variable_categories.append(category)
+
+    category_keywords = {key: list(value) for key, value in base["category_keywords"].items()}
+    food_keywords = list(category_keywords.get("Food", []))
+    if "snacks" not in food_keywords:
+        food_keywords.append("snacks")
+    category_keywords["Food"] = food_keywords
+    grocery_keywords = list(category_keywords.get("Groceries", []))
+    if "ntuc" not in grocery_keywords:
+        grocery_keywords.append("ntuc")
+    category_keywords["Groceries"] = grocery_keywords
+
+    shopping_keywords = list(base["shopping_keywords"])
+    if "uniqlo" not in shopping_keywords:
+        shopping_keywords.append("uniqlo")
+
+    electricity_words = {"electricity", "electricity bill", "electricity bills"}
+    priority_keywords = []
+    for item in base["priority_keywords"]:
+        kept = [word for word in item["keywords"] if word.casefold() not in electricity_words]
+        if kept:
+            priority_keywords.append({"category": item["category"], "keywords": kept})
+    priority_keywords.insert(
+        0,
+        {"category": "Bills (Electricity)", "keywords": ["electricity bills", "electricity bill", "electricity"]},
+    )
+
+    category_aliases = dict(base["category_aliases"])
+    category_aliases["electricity"] = "Bills (Electricity)"
+    category_aliases["electricity bill"] = "Bills (Electricity)"
+    category_aliases["electricity bills"] = "Bills (Electricity)"
+
+    return {
+        **base,
+        "variable_categories": variable_categories,
+        "category_keywords": category_keywords,
+        "priority_keywords": priority_keywords,
+        "shopping_keywords": shopping_keywords,
+        "shopping_categories": {"me": "Shopping - Me", "wife": "Shopping - My wife"},
+        "category_aliases": category_aliases,
+        "source": "test",
+    }
+
+
 class TestFollowups(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
-        cls.original_config = {
-            "variable_categories": list(categories.VARIABLE_CATEGORIES),
-            "fixed_categories": list(categories.FIXED_CATEGORIES),
-            "category_keywords": {key: list(value) for key, value in categories.CATEGORY_KEYWORDS.items()},
-            "priority_keywords": [
-                {"category": category, "keywords": list(keywords)}
-                for category, keywords in categories.BILL_PRIORITY_KEYWORDS
-            ],
-            "shopping_keywords": list(categories.SHOPPING_KEYWORDS),
-            "shopping_categories": dict(categories.SHOPPING_CATEGORIES),
-            "category_aliases": dict(categories.CATEGORY_ALIASES),
-        }
+        cls.original_config = _category_snapshot()
 
-    async def asyncSetUp(self):
-        income_categories = ["Income - A", "Income - FX", "Income - Misc"]
-        configure_category_config(
-            {
-                **self.original_config,
-                "variable_categories": [
-                    *self.original_config["variable_categories"],
-                    *[
-                        category
-                        for category in income_categories
-                        if category not in self.original_config["variable_categories"]
-                    ],
-                ],
-            }
-        )
+    def setUp(self):
+        config = _with_sample_categories(self.original_config)
+        variable_categories = list(config["variable_categories"])
+        for category in ("Income - A", "Income - FX", "Income - Misc"):
+            if category not in variable_categories:
+                variable_categories.append(category)
+        configure_category_config({**config, "variable_categories": variable_categories})
 
-    async def asyncTearDown(self):
+    def tearDown(self):
         configure_category_config(self.original_config)
 
     async def test_change_multiple_pending_categories_keeps_items_pending(self):

@@ -9,6 +9,7 @@ import unittest
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 from urllib.parse import urlencode
 
 from getrichbot import categories
@@ -350,6 +351,38 @@ class DashboardExpenseTests(unittest.TestCase):
         self.assertEqual(sheets.keywords, [])
         self.assertEqual(sheets.records[0].category, "")
         self.assertEqual(sheets.state["last_bot_message_id"], "9001")
+
+    def test_a_dated_message_without_an_amount_asks_instead_of_staying_quiet(self):
+        app, sheets, _bot = app_for()
+
+        status, body = post(app, 111, {"text": "coffee 5 Nov"})
+
+        self.assertEqual(status, 200)
+        self.assertEqual(sheets.rows, [])
+        self.assertEqual(
+            body["replies"][0]["text"],
+            "I found coffee on 5 Nov 2026, but the amount is missing. "
+            "Send it again with the amount, for example: coffee 6 5 Nov.",
+        )
+
+        for quiet in ("thanks!", "hello", "5 nov"):
+            status, body = post(app, 111, {"text": quiet})
+            self.assertEqual(status, 200)
+            self.assertEqual(body["replies"], [], quiet)
+
+    def test_enter_send_refreshes_the_list_while_the_box_is_focused(self):
+        script = Path(__file__).resolve().parents[1].joinpath("getrichbot", "dashboard.js").read_text(encoding="utf-8")
+        send = script.split("async function sendExpense", 1)[1].split("function expenseErrorText", 1)[0]
+        watch = script.split("async function runWatch", 1)[1].split("function pageIsReady", 1)[0]
+        guard = script.split("async function applyDashboardLoad", 1)[1].split("async function loginWithWidget", 1)[0]
+
+        self.assertIn("loadDashboard({ quiet: true, force: true })", send)
+        self.assertIn("restoreExpenseFocus(true, 0)", send)
+        self.assertNotIn("loadDashboard({ quiet: true })", send)
+        self.assertIn("loadDashboard({ quiet: true })", watch)
+        self.assertNotIn("force: true", watch)
+        self.assertIn("if (quiet && !force && !pageIsReady()) return false;", guard)
+        self.assertIn('active.tagName !== "INPUT"', script)
 
     def test_bare_category_saves_the_waiting_telegram_expense(self):
         email = _email_row()

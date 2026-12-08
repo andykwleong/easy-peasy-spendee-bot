@@ -126,7 +126,7 @@ def main() -> None:
 
 
 def cmd_launch(args: argparse.Namespace) -> None:
-    _ensure_dotenv_python()
+    _ensure_import_python()
     port = args.port
     if port <= 0 or port > 65535:
         raise SystemExit("Port must be a number from 1 to 65535.")
@@ -857,24 +857,40 @@ def _default_port() -> int:
         raise SystemExit("GETRICHBOT_VERIFY_PORT must be a number.") from error
 
 
-def _ensure_dotenv_python() -> None:
-    try:
-        import dotenv  # noqa: F401
+def _ensure_import_python() -> None:
+    """Use a local interpreter that can import the page code.
+
+    python-dotenv is not enough. The dashboard server imports the bot, and that
+    import needs the packages in requirements.txt. They are installed only
+    inside .venv. The server still strips Telegram, Google, and OpenAI settings
+    and does not start the live bot.
+    """
+    if _imports_ready(Path(sys.executable)):
         return
-    except ModuleNotFoundError:
-        pass
     venv_python = REPO / ".venv" / "bin" / "python"
-    if venv_python.exists() and _python_has_dotenv(venv_python):
-        os.execv(str(venv_python), [str(venv_python), *sys.argv])
-    subprocess.check_call([sys.executable, "-m", "venv", str(REPO / ".venv")])
-    subprocess.check_call(
-        [str(venv_python), "-m", "pip", "install", "--disable-pip-version-check", "python-dotenv==1.0.1"]
-    )
+    if not venv_python.exists():
+        subprocess.check_call([sys.executable, "-m", "venv", str(REPO / ".venv")])
+    if not _imports_ready(venv_python):
+        subprocess.check_call(
+            [
+                str(venv_python),
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+                "-r",
+                str(REPO / "requirements.txt"),
+            ]
+        )
     os.execv(str(venv_python), [str(venv_python), *sys.argv])
 
 
-def _python_has_dotenv(python: Path) -> bool:
-    result = subprocess.run([str(python), "-c", "import dotenv"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def _imports_ready(python: Path) -> bool:
+    result = subprocess.run(
+        [str(python), "-c", "import dotenv, google.auth, pydantic"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     return result.returncode == 0
 
 

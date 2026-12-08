@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import base64
 import html
+import json
 import logging
 import re
+import threading
+import time
 from dataclasses import dataclass
 
+from google.auth import jwt as google_jwt
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token
 from google.oauth2.credentials import Credentials
@@ -33,6 +37,22 @@ _HEADER_NAMES = {
     "x-original-to",
     "return-path",
 }
+# Public certificates Google uses to sign a Gmail push. Held in this process
+# only, so a restart downloads them again. Nothing is written to the sheet.
+_GOOGLE_CERTS_URL = "https://www.googleapis.com/oauth2/v1/certs"
+_DEFAULT_CERT_MAX_AGE_SECONDS = 60 * 60
+_MAX_CERT_MAX_AGE_SECONDS = 24 * 60 * 60
+_MAX_AGE_RE = re.compile(r"(?:^|,)\s*max-age\s*=\s*(\d+)", re.IGNORECASE)
+
+
+class _CertCache:
+    def __init__(self) -> None:
+        self.certs: dict[str, str] | None = None
+        self.until: float = 0.0
+
+
+_cert_cache = _CertCache()
+_cert_cache_lock = threading.Lock()
 
 
 class HistoryExpired(Exception):
@@ -208,7 +228,7 @@ def parse_gmail_message(message: dict) -> FetchedMail:
 
 def verify_pubsub_token(token: str, audience: str, expected_email: str | None) -> bool:
     try:
-        claim = id_token.verify_oauth2_token(token, google_requests.Request(), audience)
+        claim = _verify_google_token(token, audience)
     except Exception:
         LOGGER.info("Rejected a Gmail tap because the Google signature did not match.")
         return False
@@ -217,6 +237,116 @@ def verify_pubsub_token(token: str, audience: str, expected_email: str | None) -
     if expected_email and str(claim.get("email", "")).casefold() != expected_email.casefold():
         return False
     return True
+
+
+def _verify_google_token(token: str, audience: str):
+    """Check one push token. Download certificates again once when its key is new."""
+    certs = _google_certs(force=False)
+    if _key_id_not_cached(token, certs):
+        certs = _google_certs(force=True)
+    return id_token.verify_oauth2_token(token, _FixedCertRequest(certs), audience)
+
+
+def _google_certs(*, force: bool) -> dict[str, str]:
+    with _cert_cache_lock:
+        if not force:
+            fresh = _fresh_cached_certs()
+            if fresh is not None:
+                return fresh
+        response = _download_google_certs()
+        certs = _certs_from_response(response)
+        _cert_cache.certs = certs
+        _cert_cache.until = _now() + _cache_lifetime_seconds(_cache_control_header(response))
+        return dict(certs)
+
+
+def _fresh_cached_certs() -> dict[str, str] | None:
+    certs = _cert_cache.certs
+    if certs is None or _now() >= _cert_cache.until:
+        return None
+    return dict(certs)
+
+
+def _download_google_certs():
+    return google_requests.Request()(_GOOGLE_CERTS_URL, method="GET")
+
+
+def _certs_from_response(response) -> dict[str, str]:
+    if getattr(response, "status", None) != 200:
+        raise ValueError("Could not fetch Google certificates")
+    data = response.data
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    payload = json.loads(data.decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("Google certificates were not a key map")
+    certs: dict[str, str] = {}
+    for key, value in payload.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ValueError("Google certificates were not a key map")
+        certs[key] = value
+    return certs
+
+
+def _cache_lifetime_seconds(cache_control: str | None) -> int:
+    """How long this copy may be reused. One hour if Google omits max-age, and at most 24 hours."""
+    if not cache_control:
+        return _DEFAULT_CERT_MAX_AGE_SECONDS
+    match = _MAX_AGE_RE.search(cache_control)
+    if not match:
+        return _DEFAULT_CERT_MAX_AGE_SECONDS
+    parsed = int(match.group(1))
+    if parsed > _MAX_CERT_MAX_AGE_SECONDS:
+        return _MAX_CERT_MAX_AGE_SECONDS
+    return parsed
+
+
+def _cache_control_header(response) -> str | None:
+    headers = getattr(response, "headers", None)
+    items = getattr(headers, "items", None)
+    if items is None:
+        return None
+    for key, value in items():
+        if str(key).casefold() == "cache-control" and value is not None:
+            text = str(value).strip()
+            return text or None
+    return None
+
+
+def _key_id_not_cached(token: str, certs: dict[str, str]) -> bool:
+    try:
+        header = google_jwt.decode_header(token)
+    except Exception:
+        return False
+    key_id = header.get("kid") if hasattr(header, "get") else None
+    if not isinstance(key_id, str) or not key_id:
+        return False
+    return key_id not in certs
+
+
+def _now() -> float:
+    return time.monotonic()
+
+
+class _MemoryResponse:
+    def __init__(self, data: bytes):
+        self.status = 200
+        self.data = data
+        self.headers: dict[str, str] = {}
+
+
+class _FixedCertRequest:
+    """Hands the certificates we already hold to Google's checker, with no extra download."""
+
+    def __init__(self, certs: dict[str, str]):
+        self._data = json.dumps(certs).encode("utf-8")
+
+    def __call__(self, url, method="GET", body=None, headers=None, timeout=None, **kwargs):
+        if url == _GOOGLE_CERTS_URL and str(method or "GET").upper() == "GET":
+            return _MemoryResponse(self._data)
+        return google_requests.Request()(
+            url, method=method, body=body, headers=headers, timeout=timeout, **kwargs
+        )
 
 
 def _plain_text(payload: dict) -> str:

@@ -104,6 +104,7 @@ async function boot() {
 
 async function loadDashboard(options) {
   const quiet = Boolean(options && options.quiet);
+  const force = Boolean(options && options.force);
   const seq = ++state.loadSeq;
   if (!quiet) {
     state.loading = true;
@@ -112,7 +113,7 @@ async function loadDashboard(options) {
     renderLoading();
   }
   try {
-    return await applyDashboardLoad(quiet, seq);
+    return await applyDashboardLoad(quiet, seq, force);
   } finally {
     if (!quiet) {
       state.loading = false;
@@ -121,7 +122,7 @@ async function loadDashboard(options) {
   }
 }
 
-async function applyDashboardLoad(quiet, seq) {
+async function applyDashboardLoad(quiet, seq, force) {
   let response;
   try {
     response = await fetch(dashboardPath(), {
@@ -163,7 +164,7 @@ async function applyDashboardLoad(quiet, seq) {
     renderMessage(state.message);
     return false;
   }
-  if (quiet && !pageIsReady()) return false;
+  if (quiet && !force && !pageIsReady()) return false;
   state.payload = body;
   state.refreshNote = "";
   if (quiet) keepScroll(() => render());
@@ -525,10 +526,12 @@ async function sendExpense(payload) {
     return;
   }
   state.expenseReplies = result.replies.length ? result.replies : [{ text: "No reply. Nothing was logged.", buttons: [] }];
-  await loadDashboard({ quiet: true });
-  if (payload.text) state.expenseText = "";
+  const sentText = Boolean(payload.text);
+  await loadDashboard({ quiet: true, force: true });
+  if (sentText) state.expenseText = "";
   state.expenseBusy = false;
   render();
+  if (sentText) restoreExpenseFocus(true, 0);
 }
 
 function expenseErrorText(error) {

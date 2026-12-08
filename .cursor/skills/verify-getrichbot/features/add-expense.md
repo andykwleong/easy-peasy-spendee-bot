@@ -43,5 +43,6 @@ Preconditions:
 - Sample cafe already uses Sample Visa. The new row is the one whose shop is lunch and whose amount is $23.40.
 - The server's today for Month is 26 Sep 2026. The typed expense is dated the real today, so it shows on Recent and may be outside the September month table.
 - While Send is working the button says `Sending...`, fades, and shows a small spinning circle. The typed words stay in the box until that send finishes. A normal click is too fast to photograph, so a paused request was used for that picture.
+- Pressing Enter and choosing Send both refresh the list even while the cursor stays in the box. A background refresh still waits until the cursor leaves the box. After Send, the box is empty and the cursor stays in it.
 - Do not run `python -m getrichbot.bot`. That command is refused because Railway already runs the only live bot.
 - This server records the household confirmation in memory and does not call Telegram. The lunch row's `message_status` is how that record shows on the page.

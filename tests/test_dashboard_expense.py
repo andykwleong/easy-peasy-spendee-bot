@@ -9,6 +9,7 @@ import unittest
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 from urllib.parse import urlencode
 
 from getrichbot import categories
@@ -368,6 +369,20 @@ class DashboardExpenseTests(unittest.TestCase):
             status, body = post(app, 111, {"text": quiet})
             self.assertEqual(status, 200)
             self.assertEqual(body["replies"], [], quiet)
+
+    def test_enter_send_refreshes_the_list_while_the_box_is_focused(self):
+        script = Path(__file__).resolve().parents[1].joinpath("getrichbot", "dashboard.js").read_text(encoding="utf-8")
+        send = script.split("async function sendExpense", 1)[1].split("function expenseErrorText", 1)[0]
+        watch = script.split("async function runWatch", 1)[1].split("function pageIsReady", 1)[0]
+        guard = script.split("async function applyDashboardLoad", 1)[1].split("async function loginWithWidget", 1)[0]
+
+        self.assertIn("loadDashboard({ quiet: true, force: true })", send)
+        self.assertIn("restoreExpenseFocus(true, 0)", send)
+        self.assertNotIn("loadDashboard({ quiet: true })", send)
+        self.assertIn("loadDashboard({ quiet: true })", watch)
+        self.assertNotIn("force: true", watch)
+        self.assertIn("if (quiet && !force && !pageIsReady()) return false;", guard)
+        self.assertIn('active.tagName !== "INPUT"', script)
 
     def test_bare_category_saves_the_waiting_telegram_expense(self):
         email = _email_row()

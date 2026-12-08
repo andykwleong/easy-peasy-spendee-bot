@@ -361,6 +361,56 @@ def channel_after_card_change(config: PaymentConfig, method: PaymentMethod, curr
     return ""
 
 
+def is_fixed_category(category: str) -> bool:
+    """True when this name is one of the sheet's fixed categories."""
+    wanted = " ".join((category or "").split()).casefold()
+    if not wanted:
+        return False
+    return any(item.casefold() == wanted for item in categories_for("fixed"))
+
+
+def _year_month(value: str) -> str:
+    text = (value or "").strip()
+    if len(text) >= 7 and text[4] == "-" and text[:4].isdigit() and text[5:7].isdigit():
+        return text[:7]
+    return ""
+
+
+def fixed_double_count_message(category: str) -> str:
+    return f"This month already has a fixed {category} row. Saving will count it twice."
+
+
+def fixed_confirmation_in_month(
+    records: list[ExpenseRecord],
+    category: str,
+    expense_date: str,
+    entry_id: str = "",
+) -> bool:
+    """True when this month already has a confirmed fixed row for the same category.
+
+    A fixed confirmation is a row whose type or input is Fixed. An ordinary
+    expense that happens to use the same category name does not count. The row
+    being edited is skipped so it is not treated as its own confirmation.
+    """
+    month = _year_month(expense_date)
+    wanted = " ".join((category or "").split()).casefold()
+    if not month or not wanted:
+        return False
+    skip = (entry_id or "").strip().casefold()
+    for record in records:
+        if skip and record.entry_id.casefold() == skip:
+            continue
+        if record.status.casefold() != "confirmed":
+            continue
+        if " ".join((record.category or "").split()).casefold() != wanted:
+            continue
+        if _year_month(record.expense_date) != month:
+            continue
+        if expense_kind(record.transaction_type, record.input_type) == "fixed":
+            return True
+    return False
+
+
 def plan_edit(
     *,
     kind: str,
@@ -371,6 +421,7 @@ def plan_edit(
     current_owner: str = "",
     current_channel: str = "",
     payment_config: PaymentConfig | None = None,
+    allow_fixed_category: bool = False,
 ) -> PlannedEdit:
     if field not in {"title", "category", "amount", "card", "channel"}:
         return PlannedEdit("That change is not available.", error="invalid")
@@ -405,6 +456,11 @@ def plan_edit(
                     payment_channel="",
                     touch_payment=True,
                 )
+            if kind == "expense" and allow_fixed_category:
+                fixed_category = match_category(value, categories_for("fixed"))
+                if fixed_category is not None:
+                    # Stay an expense. Confirm fixed only deletes rows marked Fixed.
+                    return PlannedEdit("Saved.", category=fixed_category, transaction_type="Expense")
             return PlannedEdit("I do not recognize this category. Send: categories", error="invalid")
         choices = categories_for(kind)
         category = match_category(value, choices)

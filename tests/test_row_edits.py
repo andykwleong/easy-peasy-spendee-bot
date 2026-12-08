@@ -1,5 +1,6 @@
 import unittest
 from decimal import Decimal
+from pathlib import Path
 
 from getrichbot.bot import FinanceBot
 from getrichbot.cards import parse_payment_config
@@ -11,6 +12,8 @@ from getrichbot.row_edits import (
     channel_after_card_change,
     edit_choices,
     find_payment_method,
+    fixed_confirmation_in_month,
+    fixed_double_count_message,
     format_saved_row,
     parse_finished_amount,
     parse_immediate_edit,
@@ -254,6 +257,55 @@ class PlanEditTests(unittest.TestCase):
             self.assertEqual(to_income.payment_owner, "")
             self.assertEqual(to_income.payment_channel, "")
             self.assertTrue(to_income.touch_payment)
+
+            refused = plan_edit(kind="expense", field="category", value="Rent or mortgage")
+            self.assertEqual(refused.error, "invalid")
+            self.assertIsNone(refused.category)
+
+            accepted = plan_edit(
+                kind="expense",
+                field="category",
+                value="Rent or mortgage",
+                allow_fixed_category=True,
+            )
+            self.assertTrue(accepted.ok)
+            self.assertEqual(accepted.category, "Rent or mortgage")
+            self.assertEqual(accepted.transaction_type, "Expense")
+            self.assertFalse(accepted.touch_payment)
+
+            still_fixed = plan_edit(kind="fixed", field="category", value="Rent or mortgage")
+            self.assertEqual(still_fixed.transaction_type, "Fixed")
+            bot = Path(__file__).resolve().parents[1].joinpath("getrichbot", "bot.py").read_text(encoding="utf-8")
+            self.assertNotIn("allow_fixed_category", bot)
+        finally:
+            configure_category_config(original)
+
+    def test_fixed_confirmation_in_the_same_month_warns_before_a_second_count(self):
+        original = configure_snapshot()
+        configure_category_config(
+            {
+                "variable_categories": ["Food"],
+                "fixed_categories": ["Fixed - Sample"],
+                "category_keywords": {},
+                "priority_keywords": [],
+                "shopping_keywords": [],
+                "shopping_categories": {},
+                "category_aliases": {},
+                "source": "test",
+            }
+        )
+        try:
+            fixed = _sample_record("fx9001", "Fixed", "Fixed - Sample", "2026-09-30")
+            other_month = _sample_record("fx8001", "Fixed", "Fixed - Sample", "2026-08-31")
+            ordinary = _sample_record("ex1001", "Expense", "Fixed - Sample", "2026-09-12")
+            self.assertTrue(fixed_confirmation_in_month([fixed], "Fixed - Sample", "2026-09-20", "aa1001"))
+            self.assertFalse(fixed_confirmation_in_month([fixed], "Fixed - Sample", "2026-09-20", "fx9001"))
+            self.assertFalse(fixed_confirmation_in_month([other_month], "Fixed - Sample", "2026-09-20", "aa1001"))
+            self.assertFalse(fixed_confirmation_in_month([ordinary], "Fixed - Sample", "2026-09-20", "aa1001"))
+            self.assertEqual(
+                fixed_double_count_message("Fixed - Sample"),
+                "This month already has a fixed Fixed - Sample row. Saving will count it twice.",
+            )
         finally:
             configure_category_config(original)
 
@@ -579,6 +631,24 @@ def logged_reply(entry_id, message_id):
 
 def updated_rows(sheets):
     return [item["row_number"] for item in sheets.updated]
+
+
+def _sample_record(entry_id: str, transaction_type: str, category: str, expense_date: str) -> ExpenseRecord:
+    return ExpenseRecord(
+        row_number=2,
+        entry_id=entry_id,
+        timestamp="09:00:00",
+        expense_date=expense_date,
+        month=expense_date[:7],
+        logged_by="Alex",
+        raw_input="sample",
+        amount=Decimal("10.00"),
+        category=category,
+        description="Sample",
+        input_type="Fixed" if transaction_type == "Fixed" else "text",
+        status="Confirmed",
+        transaction_type=transaction_type,
+    )
 
 
 def configure_snapshot():

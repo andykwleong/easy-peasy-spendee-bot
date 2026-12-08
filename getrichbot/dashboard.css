@@ -482,6 +482,29 @@ button.card-toggle:focus-visible {
   gap: 12px;
   align-items: flex-start;
 }
+button.month-tx {
+  width: 100%;
+  min-height: 40px;
+  margin: 0;
+  padding: 8px 4px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  border-radius: 8px;
+  align-items: center;
+}
+button.month-tx:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 2px;
+}
+.fixed-warning {
+  margin-top: 8px;
+  background: var(--red-soft);
+  color: #6d2c2c;
+  border-radius: 12px;
+  padding: 10px 12px;
+}
+.fixed-warning p { margin: 0 0 8px; }
 .card-tx-shop { min-width: 0; }
 .card-tx-row .amount { flex: none; }
 .limit-block { margin-top: 12px; }

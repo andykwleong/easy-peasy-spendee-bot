@@ -37,7 +37,10 @@ from getrichbot.row_edits import (
     claim_success_message,
     expense_from_card_usage,
     expense_kind,
+    fixed_confirmation_in_month,
+    fixed_double_count_message,
     format_saved_row,
+    is_fixed_category,
     plan_claim,
     plan_edit,
 )
@@ -390,6 +393,7 @@ class DashboardApp:
         if not recent_scope_allowed(scope, self._household_labels()) or not cards_scope_allowed(cards_scope, self._household_labels()):
             return _json(400, {"ok": False, "error": "scope"})
         cycle_offset = cycle_offset_from_value(payload.get("cycle"))
+        confirm_double = payload.get("confirm_double") is True
         try:
             result = self._write_edit(
                 label,
@@ -402,6 +406,7 @@ class DashboardApp:
                 cards_scope,
                 missing_category,
                 cycle_offset,
+                confirm_double,
             )
         except ValueError:
             return _json(400, {"ok": False, "error": "cards"})
@@ -427,6 +432,7 @@ class DashboardApp:
         cards_scope: str,
         missing_category: bool = False,
         cycle_offset: int = 0,
+        confirm_double: bool = False,
     ) -> tuple[int, dict] | None:
         with self._sheet_lock:
             records = self.context.sheets.get_expense_records(self.context.raw_sheet)
@@ -492,9 +498,22 @@ class DashboardApp:
                 current_owner=current_owner,
                 current_channel=current_channel,
                 payment_config=payment_config,
+                allow_fixed_category=kind == "expense",
             )
             if not planned.ok:
                 return 400, {"ok": False, "error": planned.error, "message": planned.message}
+            if (
+                source == "expense"
+                and planned.category
+                and is_fixed_category(planned.category)
+                and not confirm_double
+                and fixed_confirmation_in_month(records, planned.category, current_date, entry_id)
+            ):
+                return 409, {
+                    "ok": False,
+                    "error": "fixed_double",
+                    "message": fixed_double_count_message(planned.category),
+                }
             title_only = (
                 planned.description is not None
                 and planned.amount is None
@@ -515,7 +534,7 @@ class DashboardApp:
                     payment_channel=planned.payment_channel if planned.touch_payment else None,
                 )
                 mark_after_write = _sheet_change_mark(self.context.sheets)
-                if planned.category is not None:
+                if planned.category is not None and not is_fixed_category(planned.category):
                     apply_email_shop_correction(
                         self.context.sheets,
                         self.context.category_keywords_sheet,
@@ -523,6 +542,7 @@ class DashboardApp:
                         planned.category,
                         records,
                     )
+                if planned.category is not None:
                     remember_category_choice(self.context.sheets, record.entry_id, planned.category)
                 if not title_only:
                     try:

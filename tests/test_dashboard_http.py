@@ -2207,5 +2207,114 @@ class DashboardCycleHttpTests(unittest.TestCase):
         self.assertIn("amount-btn", script)
 
 
+class FixedCategoryOnExpenseTests(unittest.TestCase):
+    def test_expense_row_can_use_a_fixed_category_without_becoming_fixed(self):
+        from dataclasses import replace
+
+        from getrichbot import categories
+        from getrichbot.categories import configure_category_config
+
+        original = {
+            "variable_categories": list(categories.VARIABLE_CATEGORIES),
+            "fixed_categories": list(categories.FIXED_CATEGORIES),
+            "category_keywords": {key: list(value) for key, value in categories.CATEGORY_KEYWORDS.items()},
+            "priority_keywords": [
+                {"category": category, "keywords": list(keywords)}
+                for category, keywords in categories.BILL_PRIORITY_KEYWORDS
+            ],
+            "shopping_keywords": list(categories.SHOPPING_KEYWORDS),
+            "shopping_categories": dict(categories.SHOPPING_CATEGORIES),
+            "category_aliases": dict(categories.CATEGORY_ALIASES),
+            "source": "test",
+        }
+        configure_category_config(
+            {
+                "variable_categories": ["Food", "Transport", "Income - Misc"],
+                "fixed_categories": ["Fixed - Sample"],
+                "category_keywords": {},
+                "priority_keywords": [],
+                "shopping_keywords": [],
+                "shopping_categories": {},
+                "category_aliases": {},
+                "source": "test",
+            }
+        )
+        try:
+            sheets = EditableSheets()
+            sheets.records[0] = replace(sheets.records[0], input_type="Email", description="Sample cafe")
+            sheets.records.append(
+                ExpenseRecord(
+                    row_number=9,
+                    entry_id="fx9001",
+                    timestamp="09:00:00",
+                    expense_date="2026-09-30",
+                    month="2026-09",
+                    logged_by="Alex",
+                    raw_input="Fixed expense confirmation: Fixed - Sample",
+                    amount=Decimal("100.00"),
+                    category="Fixed - Sample",
+                    description="Fixed - Sample",
+                    input_type="Fixed",
+                    status="Confirmed",
+                    transaction_type="Fixed",
+                )
+            )
+            app, _sheets = app_for(sheets)
+            _status, headers, _payload = app.handle(
+                "POST",
+                "/api/session/widget",
+                {"Content-Type": "application/json"},
+                json.dumps(sign_widget(111)).encode(),
+                secure=True,
+            )
+            cookie = dict(headers)["Set-Cookie"].split(";", 1)[0]
+            signed = {"Content-Type": "application/json", "Cookie": cookie}
+            body = {
+                "id": "aa1001",
+                "source": "expense",
+                "field": "category",
+                "value": "Fixed - Sample",
+            }
+
+            warned_status, _, warned_body = app.handle(
+                "POST",
+                "/api/dashboard/edit",
+                signed,
+                json.dumps(body).encode(),
+                secure=True,
+            )
+            warned = body_json(warned_body)
+            self.assertEqual(warned_status, 409)
+            self.assertEqual(warned["error"], "fixed_double")
+            self.assertEqual(
+                warned["message"],
+                "This month already has a fixed Fixed - Sample row. Saving will count it twice.",
+            )
+            self.assertEqual(sheets.writes, [])
+            self.assertEqual(sheets.keywords, [])
+            untouched = next(row for row in sheets.records if row.entry_id == "aa1001")
+            self.assertEqual(untouched.category, "Food")
+            self.assertEqual(untouched.transaction_type, "Expense")
+
+            saved_status, _, saved_body = app.handle(
+                "POST",
+                "/api/dashboard/edit",
+                signed,
+                json.dumps({**body, "confirm_double": True}).encode(),
+                secure=True,
+            )
+            self.assertEqual(saved_status, 200)
+            saved = next(row for row in sheets.records if row.entry_id == "aa1001")
+            self.assertEqual(saved.category, "Fixed - Sample")
+            self.assertEqual(saved.transaction_type, "Expense")
+            self.assertEqual(saved.input_type, "Email")
+            self.assertEqual(sheets.keywords, [])
+            shown = next(item for item in body_json(saved_body)["recent"] if item["id"] == "aa1001")
+            self.assertEqual(shown["kind"], "expense")
+            self.assertEqual(shown["category"], "Fixed - Sample")
+        finally:
+            configure_category_config(original)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -50,7 +50,7 @@ from getrichbot.eval_diagnosis import recheck_stored_proposal
 from getrichbot.eval_diagnosis import why_for
 from getrichbot.eval_log import eval_sheet_row
 from getrichbot.eval_log import failed_message_ids
-from getrichbot.eval_log import limit_mail_text
+from getrichbot.eval_log import present_mail
 from getrichbot.eval_log import mask_card_digits
 from getrichbot.eval_log import parse_eval_rows
 from getrichbot.eval_log import valid_message_id
@@ -949,9 +949,11 @@ class EmailService:
             }
             if public["prompt_reason"]:
                 prompt = cursor_prompt(reason, body, "Do not log a guessed amount.")
+        shown, full = present_mail(body)
         return {
             "ok": True,
-            "body": limit_mail_text(body),
+            "body": shown,
+            "full_body": full,
             "diagnosis": public,
             "cursor_prompt": prompt,
         }

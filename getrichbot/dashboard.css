@@ -330,9 +330,7 @@ button.eval-card-top {
 .eval-mail {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  margin-top: 8px;
-  max-height: 280px;
-  overflow: auto;
+  margin: 0;
   font: inherit;
   color: var(--ink);
 }

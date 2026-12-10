@@ -128,6 +128,22 @@ class HtmlMailTests(unittest.TestCase):
         self.assertNotIn("COMMENT ONLY", body)
         self.assertIn("To:\t SAMPLE PERSON", body.splitlines())
 
+    def test_plain_and_html_parts_both_stay_in_the_parser_text(self):
+        charge = "SGD 23.20 at SAMPLE SHOP"
+        message = {
+            "payload": {
+                "mimeType": "multipart/alternative",
+                "headers": [],
+                "parts": [
+                    {"mimeType": "text/plain", "headers": [], "body": {"data": _encode(charge)}},
+                    {"mimeType": "text/html", "headers": [], "body": {"data": _encode("<p>" + charge + "</p>")}},
+                ],
+            }
+        }
+        body = parse_gmail_message(message).body
+        self.assertGreaterEqual(body.count("SGD 23.20"), 2)
+        self.assertGreaterEqual(body.count("SAMPLE SHOP"), 2)
+
     def test_plain_text_part_is_left_as_written(self):
         raw = "To: SAMPLE PERSON\n<td>not converted</td>"
         message = {

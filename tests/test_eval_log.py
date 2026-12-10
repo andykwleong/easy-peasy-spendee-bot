@@ -770,7 +770,31 @@ class EvalDashboardTests(unittest.TestCase):
         css_status, _, css_payload = app.handle("GET", "/dashboard.css", {}, b"", secure=False)
         style = css_payload.decode()
         self.assertEqual(css_status, 200)
-        self.assertNotIn("max-height: 280px", style)
+        short = style.split(".eval-mail {", 1)[1].split("}", 1)[0]
+        self.assertNotIn("max-height", short)
+        self.assertNotIn("overflow:", short)
+        self.assertIn(".eval-mail.is-full", style)
+        full = style.split(".eval-mail.is-full", 1)[1].split("}", 1)[0]
+        self.assertIn("max-height: 280px", full)
+        self.assertIn("overflow: auto", full)
+        self.assertIn('classList.add("is-full")', script)
+
+    def test_changed_purchases_are_newest_first_by_date_and_time(self):
+        raw = [
+            ["2026-10-15", "m-mid", "Bank", "Middle", "pass", "logged", "mid111", "Food", "keyword", "Groceries"],
+            ["2026-09-01", "m-old", "Bank", "Old", "pass", "logged", "old111", "Food", "keyword", "Transport"],
+            ["2026-11-02", "m-am", "Bank", "Morning", "pass", "logged", "am1111", "Food", "keyword", "Bills"],
+            ["2026-11-02", "m-pm", "Bank", "Evening", "pass", "logged", "pm1111", "Food", "keyword", "Shopping"],
+        ]
+        records = [
+            _expense("mid111", "2026-10-15", "12:00:00", "Middle cafe"),
+            _expense("old111", "2026-09-01", "09:00:00", "Old cafe"),
+            _expense("am1111", "2026-11-02", "08:00:00", "Morning cafe"),
+            _expense("pm1111", "2026-11-02", "18:00:00", "Evening cafe"),
+        ]
+        view = eval_view(raw, records, [], {}, date(2026, 11, 3))
+        changed = [row["shop"] for row in view["purchases"] if row["changed"]]
+        self.assertEqual(changed, ["Evening cafe", "Morning cafe", "Middle cafe", "Old cafe"])
 
 
 _CHARGE = "SGD 23.20 at SAMPLE SHOP"
@@ -859,6 +883,22 @@ class DisplayMailTests(unittest.TestCase):
         self.assertIn("auto-generated", shown)
         self.assertNotIn("\n\n\n", shown)
         self.assertTrue(shown.strip())
+
+    def test_a_footer_before_the_amount_does_not_hide_the_charge(self):
+        raw = "\n".join(
+            (
+                "Bank alert",
+                "Please do not reply to this email.",
+                "SGD 23.20 at SAMPLE SHOP",
+                "Thank you for banking with us.",
+                "More legal text",
+            )
+        )
+        shown = _display(raw)
+        self.assertIn("Please do not reply to this email.", shown)
+        self.assertIn("SGD 23.20 at SAMPLE SHOP", shown)
+        self.assertNotIn("Thank you for banking", shown)
+        self.assertNotIn("More legal text", shown)
 
     def test_a_bank_mail_keeps_one_charge(self):
         shown = _display(_LONG_MAIL)

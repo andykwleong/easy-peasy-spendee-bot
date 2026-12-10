@@ -228,6 +228,11 @@ def eval_view(
         entry_id = str(getattr(record, "entry_id", "") or "")
         if entry_id:
             shops[entry_id.casefold()] = str(getattr(record, "description", "") or "")
+    clocks: dict[str, str] = {}
+    for record in list(records or []) + list(card_usage or []):
+        entry_id = str(getattr(record, "entry_id", "") or "").casefold()
+        if entry_id and entry_id not in clocks:
+            clocks[entry_id] = str(getattr(record, "timestamp", "") or "")
     emails = []
     purchases = []
     for row in parse_eval_rows(raw_rows):
@@ -244,14 +249,19 @@ def eval_view(
         if not row.purchase:
             continue
         purchases.append(
-            {
-                "date": row.logged_on,
-                "shop": shops.get(row.entry_id.casefold(), ""),
-                "first_category": row.first_category,
-                "final_category": row.final_category,
-                "changed": is_category_miss(row.first_category, row.final_category, row.category_source),
-            }
+            (
+                (row.logged_on or "", clocks.get(row.entry_id.casefold(), ""), row.entry_id or ""),
+                {
+                    "date": row.logged_on,
+                    "shop": shops.get(row.entry_id.casefold(), ""),
+                    "first_category": row.first_category,
+                    "final_category": row.final_category,
+                    "changed": is_category_miss(row.first_category, row.final_category, row.category_source),
+                },
+            )
         )
+    purchases.sort(key=lambda item: item[0], reverse=True)
+    purchases = [item[1] for item in purchases]
     return {
         "today": today.isoformat(),
         "emails": emails,
@@ -313,6 +323,9 @@ def failed_message_ids(raw_rows: list[list[str]] | None) -> set[str]:
     return {row.message_id for row in parse_eval_rows(raw_rows) if row.result != "pass" and row.message_id}
 
 
+_AMOUNT_RE = re.compile(
+    r"(?i)(?:S\$|US\$|SGD|USD|MYR|EUR|JPY|THB|GBP|AUD|HKD|IDR|KRW|TWD|CNY|\$)\s*\d|\d+\.\d{2}"
+)
 _FORWARD_RE = re.compile(r"^-{5,}\s*forwarded message\s*-{5,}\s*$", re.IGNORECASE)
 _FORWARD_HEADER_RE = re.compile(r"^(?:from|date|subject|to)\s*:", re.IGNORECASE)
 _FOOTER_MARKERS = (
@@ -407,15 +420,17 @@ def _drop_repeated_copy(text: str) -> str:
 
 def _cut_footer(text: str) -> str:
     lines = text.splitlines()
-    content_seen = False
+    amount_at = None
     for index, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if content_seen and _is_footer(stripped):
+        if _AMOUNT_RE.search(line):
+            amount_at = index
+            break
+    if amount_at is None:
+        return text
+    for index in range(amount_at + 1, len(lines)):
+        stripped = lines[index].strip()
+        if stripped and _is_footer(stripped):
             return "\n".join(lines[:index])
-        if not _is_footer(stripped):
-            content_seen = True
     return text
 
 

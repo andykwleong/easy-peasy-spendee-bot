@@ -334,6 +334,10 @@ button.eval-card-top {
   font: inherit;
   color: var(--ink);
 }
+.eval-mail.is-full {
+  max-height: 280px;
+  overflow: auto;
+}
 .tx-date, .tx-card { margin-top: 2px; }
 .tx-category { min-width: 0; }
 .tx-logged { overflow-wrap: anywhere; }

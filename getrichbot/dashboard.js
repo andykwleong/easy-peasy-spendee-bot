@@ -1825,6 +1825,7 @@ function failedMailBody() {
   const wrap = el("div");
   const note = el("pre", "eval-mail");
   const showingFull = state.evalShowFull && state.evalOpenFull;
+  if (showingFull) note.classList.add("is-full");
   if (state.evalOpenError) note.textContent = state.evalOpenError;
   else if (showingFull) note.textContent = state.evalOpenFull;
   else if (state.evalOpenText) note.textContent = state.evalOpenText;

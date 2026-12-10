@@ -35,9 +35,12 @@ const state = {
   evalPeriod: "",
   evalOpenId: "",
   evalOpenText: "",
+  evalOpenFull: "",
+  evalShowFull: false,
   evalOpenError: "",
   evalOpenDiagnosis: null,
   evalOpenPrompt: "",
+  evalShowPrompt: false,
   evalActionError: "",
   evalBusy: "",
   evalOpenGroup: "",
@@ -1700,12 +1703,7 @@ function evalPeriodChip(id, label, period) {
   chip.addEventListener("click", () => {
     if (state.evalPeriod === id) return;
     state.evalPeriod = id;
-    state.evalOpenId = "";
-    state.evalOpenText = "";
-    state.evalOpenError = "";
-    state.evalOpenDiagnosis = null;
-    state.evalOpenPrompt = "";
-    state.evalActionError = "";
+    closeOpenedMail();
     state.evalOpenGroup = "";
     render();
   });
@@ -1789,6 +1787,7 @@ function renderFailedMail(row) {
   const item = el("div", "eval-card" + (open ? " open" : ""));
   const top = el("button", "eval-card-top");
   top.type = "button";
+  top.setAttribute("aria-label", row.subject || "(no subject)");
   top.setAttribute("aria-expanded", String(open));
   top.addEventListener("click", () => toggleFailedMail(row.message_id));
   const titles = el("div");
@@ -1801,21 +1800,48 @@ function renderFailedMail(row) {
   return item;
 }
 
+function closeOpenedMail() {
+  state.evalOpenId = "";
+  state.evalOpenText = "";
+  state.evalOpenFull = "";
+  state.evalShowFull = false;
+  state.evalOpenError = "";
+  state.evalOpenDiagnosis = null;
+  state.evalOpenPrompt = "";
+  state.evalShowPrompt = false;
+  state.evalActionError = "";
+}
+
 function failedMailDetail(row) {
   const detail = el("div", "eval-detail");
-  detail.append(failedMailBody());
   const diagnosis = state.evalOpenDiagnosis || row.diagnosis || null;
   if (diagnosis) detail.append(evalDiagnosisBlock(row, diagnosis));
+  detail.append(failedMailBody());
   if (state.evalActionError) detail.append(el("p", "sub", state.evalActionError));
   return detail;
 }
 
 function failedMailBody() {
+  const wrap = el("div");
   const note = el("pre", "eval-mail");
+  const showingFull = state.evalShowFull && state.evalOpenFull;
+  if (showingFull) note.classList.add("is-full");
   if (state.evalOpenError) note.textContent = state.evalOpenError;
+  else if (showingFull) note.textContent = state.evalOpenFull;
   else if (state.evalOpenText) note.textContent = state.evalOpenText;
   else note.textContent = "Reading that mail...";
-  return note;
+  wrap.append(note);
+  if (!state.evalOpenError && state.evalOpenFull && state.evalOpenFull !== state.evalOpenText) {
+    const toggle = el("button", "ghost", showingFull ? "Hide full email" : "Show full email");
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", String(Boolean(showingFull)));
+    toggle.addEventListener("click", () => {
+      state.evalShowFull = !state.evalShowFull;
+      render();
+    });
+    wrap.append(toggle);
+  }
+  return wrap;
 }
 
 function evalDiagnosisBlock(row, diagnosis) {
@@ -1830,14 +1856,24 @@ function evalDiagnosisBlock(row, diagnosis) {
   if (diagnosis.data_fix) {
     block.append(el("p", "", diagnosis.data_fix));
   } else if (state.evalOpenPrompt) {
-    block.append(el("p", "eval-label", "Fix it in Cursor"));
-    const box = el("textarea", "eval-prompt");
-    box.readOnly = true;
-    box.value = state.evalOpenPrompt;
-    const copy = el("button", "ghost eval-copy", "Copy");
-    copy.type = "button";
-    copy.addEventListener("click", () => copyEvalPrompt(copy, box));
-    block.append(box, copy);
+    const open = Boolean(state.evalShowPrompt);
+    const toggle = el("button", "ghost", open ? "Hide the Cursor prompt" : "Fix it in Cursor");
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.addEventListener("click", () => {
+      state.evalShowPrompt = !state.evalShowPrompt;
+      render();
+    });
+    block.append(toggle);
+    if (open) {
+      const box = el("textarea", "eval-prompt");
+      box.readOnly = true;
+      box.value = state.evalOpenPrompt;
+      const copy = el("button", "ghost eval-copy", "Copy");
+      copy.type = "button";
+      copy.addEventListener("click", () => copyEvalPrompt(copy, box));
+      block.append(box, copy);
+    }
   }
   const status = diagnosis.status || "";
   if (status === "dismissed") {
@@ -1909,10 +1945,7 @@ function settleEval(messageId, action) {
     }
     if (body.agent_eval) {
       state.payload = body;
-      state.evalOpenId = "";
-      state.evalOpenText = "";
-      state.evalOpenDiagnosis = null;
-      state.evalOpenPrompt = "";
+      closeOpenedMail();
     }
     state.message = body.message || "";
     render();
@@ -1925,22 +1958,14 @@ function settleEval(messageId, action) {
 
 function toggleFailedMail(messageId) {
   if (state.evalOpenId === messageId) {
-    state.evalOpenId = "";
-    state.evalOpenText = "";
-    state.evalOpenError = "";
-    state.evalOpenDiagnosis = null;
-    state.evalOpenPrompt = "";
-    state.evalActionError = "";
+    closeOpenedMail();
     render();
     return;
   }
+  closeOpenedMail();
   state.evalOpenId = messageId;
-  state.evalOpenText = "";
-  state.evalOpenError = "";
-  state.evalOpenDiagnosis = null;
-  state.evalOpenPrompt = "";
-  state.evalActionError = "";
   render();
+  revealOpenedMail();
   const headers = telegramInitData() && !state.loggedOut ? { "X-Telegram-Init-Data": telegramInitData() } : {};
   fetch("/api/dashboard/eval-mail?id=" + encodeURIComponent(messageId), {
     credentials: "same-origin",
@@ -1950,15 +1975,32 @@ function toggleFailedMail(messageId) {
     if (!body || !body.ok) state.evalOpenError = (body && body.message) || "I could not read that mail.";
     else {
       state.evalOpenText = body.body || "That mail had no text.";
+      state.evalOpenFull = body.full_body || state.evalOpenText;
+      state.evalShowFull = false;
       state.evalOpenDiagnosis = body.diagnosis || null;
       state.evalOpenPrompt = body.cursor_prompt || "";
+      state.evalShowPrompt = false;
     }
     render();
+    revealOpenedMail();
   }).catch(() => {
     if (state.evalOpenId !== messageId) return;
     state.evalOpenError = "I could not read that mail.";
     render();
+    revealOpenedMail();
   });
+}
+
+function revealOpenedMail() {
+  const open = document.querySelector(".eval-card.open");
+  const mail = open && open.querySelector(".eval-mail");
+  if (!open || !mail) return;
+  const header = document.querySelector(".top");
+  const offset = header ? header.getBoundingClientRect().height + 8 : 0;
+  const mailBox = mail.getBoundingClientRect();
+  const cardBox = open.getBoundingClientRect();
+  if (mailBox.bottom <= window.innerHeight && cardBox.top >= offset) return;
+  window.scrollTo(0, Math.max(0, cardBox.top + window.scrollY - offset));
 }
 
 function renderCategoryEval(info, period) {

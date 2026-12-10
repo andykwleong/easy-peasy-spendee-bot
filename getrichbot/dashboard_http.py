@@ -27,7 +27,7 @@ from getrichbot.dashboard_expense import command_reply, submit_callback, submit_
 from getrichbot.dashboard_view import build_dashboard_payload, cards_scope_allowed, named_household_labels, recent_scope_allowed
 from getrichbot.eval_diagnosis import diagnoses_by_message
 from getrichbot.eval_log import failed_message_ids
-from getrichbot.eval_log import limit_mail_text
+from getrichbot.eval_log import present_mail
 from getrichbot.eval_log import remember_category_choice
 from getrichbot.eval_log import valid_message_id
 from getrichbot.group_post import marks_from_state_rows
@@ -967,7 +967,8 @@ class DashboardApp:
         except Exception:
             LOGGER.exception("Dashboard could not read that one mail. The rest of Eval is unchanged.")
             return _json(200, {"ok": False, "message": "I could not read that mail."})
-        return _json(200, {"ok": True, "body": limit_mail_text(str(body or ""))})
+        shown, full = present_mail(str(body or ""))
+        return _json(200, {"ok": True, "body": shown, "full_body": full})
 
     def _eval_diagnosis(self, headers: dict[str, str], body: bytes) -> tuple[int, list[tuple[str, str]], bytes]:
         identity = self._identity_from_headers(headers)

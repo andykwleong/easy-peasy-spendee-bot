@@ -330,11 +330,13 @@ button.eval-card-top {
 .eval-mail {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  margin-top: 8px;
-  max-height: 280px;
-  overflow: auto;
+  margin: 0;
   font: inherit;
   color: var(--ink);
+}
+.eval-mail.is-full {
+  max-height: 280px;
+  overflow: auto;
 }
 .tx-date, .tx-card { margin-top: 2px; }
 .tx-category { min-width: 0; }

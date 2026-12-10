@@ -37,6 +37,26 @@ INSTANCE = STATE / "instance.json"
 DEFAULT_PORT = 41731
 VERIFY_TOKEN = "verify-local-dashboard-token"
 TODAY = date(2026, 9, 26)
+QUIET_MAIL = "\n".join(
+    (
+        "---------- Forwarded message ---------",
+        "From: Alerts <alerts@bank.example>",
+        "Date: Thu, 5 Oct 2026 at 10:20 AM",
+        "Subject: Card alert",
+        "To: person@example.com",
+        "",
+        "Amount",
+        "",
+        "",
+        "",
+        "SGD 23.20 at SAMPLE SHOP",
+        "",
+        "",
+        "",
+        "Thank you for banking with us.",
+        "This e-mail is confidential.",
+    )
+)
 VIEWERS = {
     "alex": {"id": 111, "first_name": "Alex", "label": "Alex"},
     "sam": {"id": 222, "first_name": "Sam", "label": "Sam"},
@@ -254,6 +274,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
     from getrichbot.bot import FinanceBot
     from getrichbot.categories import DEFAULT_CATEGORY_CONFIG, configure_category_config
     from getrichbot.dashboard_http import DashboardApp, DashboardContext, DashboardHTTPServer
+    from getrichbot.eval_log import present_mail
 
     configure_category_config({**DEFAULT_CATEGORY_CONFIG, "source": "verification-public-example"})
     sheets = FakeSheets()
@@ -293,6 +314,30 @@ def cmd_serve(args: argparse.Namespace) -> None:
     if ":" in context.bot_token or context.bot_token != VERIFY_TOKEN:
         raise SystemExit("Refusing to start with a token that is not the local verification token.")
     app = DashboardApp(context)
+
+    class _QuietMail:
+        def open_unlogged(self, message_id: str) -> dict:
+            if message_id != "sample-quiet-mail":
+                return {"ok": False, "message": "I could not read that mail."}
+            shown, full = present_mail(QUIET_MAIL)
+            return {
+                "ok": True,
+                "body": shown,
+                "full_body": full,
+                "diagnosis": {
+                    "status": "proposed",
+                    "what_went_wrong": "The amount was not in the mail.",
+                    "why_it_failed": "No amount was found in this mail.",
+                    "what_i_will_do": "I will not log this mail.",
+                    "approve": False,
+                    "failed_check": "The amount line was missing.",
+                    "data_fix": "",
+                    "prompt_reason": "",
+                },
+                "cursor_prompt": "/poteto-mode\n\nSample prompt for this mail.\n",
+            }
+
+    app.email_service = _QuietMail()
     expense_bot = FinanceBot(_VerifyBotSettings(), sheets)
     expense_bot.group_notifier = _remember_group_post
     app.attach_expense_bot(expense_bot)

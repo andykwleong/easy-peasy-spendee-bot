@@ -36,6 +36,7 @@ from getrichbot.eval_log import whole_percent
 from getrichbot.gmail_watch import HISTORY_KEY
 from getrichbot.group_post import MESSAGE_FAIL
 from getrichbot.group_post import MESSAGE_SENT
+from getrichbot.models import CardUsageRecord
 from getrichbot.models import ExpenseRecord
 from getrichbot.sheet_changes import SheetChanges
 from getrichbot.sheets import SheetsClient
@@ -638,10 +639,54 @@ class EvalDashboardTests(unittest.TestCase):
             [],
             {"aa1001": MESSAGE_SENT, "cc3003": MESSAGE_FAIL},
         )
-        self.assertEqual([row["sent"] for row in rows], [True, False])
-        self.assertEqual(rows[1]["shop"], "Sample cafe")
-        self.assertEqual(rows[1]["date"], "2026-11-03")
+        self.assertEqual([row["sent"] for row in rows], [False, True])
+        self.assertEqual(rows[0]["shop"], "Sample cafe")
+        self.assertEqual(rows[0]["date"], "2026-11-03")
+        self.assertEqual(rows[1]["date"], "2026-11-02")
         self.assertNotIn("bb2002", json.dumps(rows))
+
+    def test_group_notes_are_newest_first_across_expenses_and_card_rows(self):
+        records = [
+            _expense("old111", "2026-09-01", "09:00:00", "Old cafe"),
+            _expense("late222", "2026-09-20", "18:00:00", "Late cafe"),
+            _expense("blank1", "", "", "Undated cafe"),
+        ]
+        usage = [_card("mid333", "2026-09-20", "08:00:00", "Morning stall")]
+        rows = group_message_rows(
+            records,
+            usage,
+            {
+                "old111": MESSAGE_FAIL,
+                "late222": MESSAGE_FAIL,
+                "blank1": MESSAGE_FAIL,
+                "mid333": MESSAGE_FAIL,
+            },
+        )
+        self.assertEqual(
+            [row["shop"] for row in rows],
+            ["Late cafe", "Morning stall", "Old cafe", "Undated cafe"],
+        )
+
+    def test_opened_mail_hides_the_footer_and_keeps_the_full_text(self):
+        sheets = FakeSheets()
+        sheets.get_eval_log_rows = lambda: [
+            ["2026-11-03", "mail-1", "Bank alerts", "A charge", "fail", "no_card", "", "", "", ""],
+        ]
+        app, _sheets = app_for(sheets)
+        app.read_mail = lambda _message_id: _LONG_MAIL
+        headers = {"X-Telegram-Init-Data": sign_webapp(111)}
+        status, _, payload = app.handle("GET", "/api/dashboard/eval-mail?id=mail-1", headers, b"", secure=True)
+        body = body_json(payload)
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertIn("SGD 23.20 at SAMPLE SHOP", body["body"])
+        self.assertNotIn("Thank you for banking", body["body"])
+        self.assertNotIn("Forwarded message", body["body"])
+        self.assertEqual(body["body"].count("SGD 23.20"), 1)
+        self.assertNotIn("\n\n\n", body["body"])
+        self.assertIn("Thank you for banking", body["full_body"])
+        self.assertIn("Forwarded message", body["full_body"])
+        self.assertGreater(body["full_body"].count("SGD 23.20"), 1)
 
     def test_opening_one_failed_mail_masks_the_card_and_a_miss_stays_on_that_row(self):
         sheets = FakeSheets()
@@ -712,22 +757,207 @@ class EvalDashboardTests(unittest.TestCase):
         self.assertIn(".fill-green { background: #1b6b45; }", style)
         self.assertIn(".fill-red { background: #c44747; }", style)
 
+    def test_the_opened_mail_puts_the_diagnosis_first_and_hides_the_prompt(self):
+        app, _sheets = app_for()
+        status, _, payload = app.handle("GET", "/dashboard.js", {}, b"", secure=False)
+        script = payload.decode()
+        self.assertEqual(status, 200)
+        self.assertIn("Show full email", script)
+        self.assertIn("Hide full email", script)
+        detail = script.split("function failedMailDetail", 1)[1].split("function failedMailBody", 1)[0]
+        self.assertLess(detail.index("evalDiagnosisBlock"), detail.index("failedMailBody"))
+        self.assertIn("evalShowPrompt", script)
+        css_status, _, css_payload = app.handle("GET", "/dashboard.css", {}, b"", secure=False)
+        style = css_payload.decode()
+        self.assertEqual(css_status, 200)
+        short = style.split(".eval-mail {", 1)[1].split("}", 1)[0]
+        self.assertNotIn("max-height", short)
+        self.assertNotIn("overflow:", short)
+        self.assertIn(".eval-mail.is-full", style)
+        full = style.split(".eval-mail.is-full", 1)[1].split("}", 1)[0]
+        self.assertIn("max-height: 280px", full)
+        self.assertIn("overflow: auto", full)
+        self.assertIn('classList.add("is-full")', script)
 
-def _expense(entry_id: str, expense_date: str) -> ExpenseRecord:
+    def test_changed_purchases_are_newest_first_by_date_and_time(self):
+        raw = [
+            ["2026-10-15", "m-mid", "Bank", "Middle", "pass", "logged", "mid111", "Food", "keyword", "Groceries"],
+            ["2026-09-01", "m-old", "Bank", "Old", "pass", "logged", "old111", "Food", "keyword", "Transport"],
+            ["2026-11-02", "m-am", "Bank", "Morning", "pass", "logged", "am1111", "Food", "keyword", "Bills"],
+            ["2026-11-02", "m-pm", "Bank", "Evening", "pass", "logged", "pm1111", "Food", "keyword", "Shopping"],
+        ]
+        records = [
+            _expense("mid111", "2026-10-15", "12:00:00", "Middle cafe"),
+            _expense("old111", "2026-09-01", "09:00:00", "Old cafe"),
+            _expense("am1111", "2026-11-02", "08:00:00", "Morning cafe"),
+            _expense("pm1111", "2026-11-02", "18:00:00", "Evening cafe"),
+        ]
+        view = eval_view(raw, records, [], {}, date(2026, 11, 3))
+        changed = [row["shop"] for row in view["purchases"] if row["changed"]]
+        self.assertEqual(changed, ["Evening cafe", "Morning cafe", "Middle cafe", "Old cafe"])
+
+
+_CHARGE = "SGD 23.20 at SAMPLE SHOP"
+_LONG_MAIL = "\n".join(
+    (
+        "---------- Forwarded message ---------",
+        "From: Alerts <alerts@bank.example>",
+        "Date: Thu, 5 Oct 2026 at 10:20 AM",
+        "Subject: Card alert",
+        "To: person@example.com",
+        "",
+        "Amount",
+        "",
+        "",
+        "",
+        _CHARGE,
+        "",
+        "",
+        "",
+        "Thank you for banking with us.",
+        "This e-mail is confidential.",
+        "",
+        "Amount",
+        "",
+        "",
+        "",
+        _CHARGE,
+        "",
+        "Thank you for using Citi Alerts.",
+    )
+)
+
+
+class DisplayMailTests(unittest.TestCase):
+    def test_blank_lines_collapse_and_the_charge_stays(self):
+        shown = _display("Amount\n" + ("\n" * 40) + _CHARGE + "\n" + ("\n" * 30) + "Card")
+        self.assertIn(_CHARGE, shown)
+        self.assertNotIn("\n\n\n", shown)
+
+    def test_a_second_copy_is_dropped_and_the_charge_stays_once(self):
+        one = "\n".join(("Transaction amount", "SGD 23.20", "Shop", "SAMPLE SHOP", "Date", "05 Oct 2026"))
+        shown = _display(one + "\n\n" + one.replace("SGD 23.20", "SGD\t23.20"))
+        self.assertEqual(shown.count("SGD 23.20"), 1)
+        self.assertEqual(shown.count("SAMPLE SHOP"), 1)
+        self.assertIn("05 Oct 2026", shown)
+
+    def test_the_forwarding_header_is_dropped_and_a_later_from_line_stays(self):
+        raw = "\n".join(
+            (
+                "---------- Forwarded message ---------",
+                "From: Alerts <alerts@bank.example>",
+                "Date: Thu, 5 Oct 2026 at 10:20 AM",
+                "Subject: Card alert",
+                "To: person@example.com",
+                "",
+                _CHARGE,
+                "From: Sample Visa",
+            )
+        )
+        shown = _display(raw)
+        self.assertNotIn("Forwarded message", shown)
+        self.assertNotIn("alerts@bank.example", shown)
+        self.assertNotIn("person@example.com", shown)
+        self.assertIn(_CHARGE, shown)
+        self.assertIn("From: Sample Visa", shown)
+
+    def test_each_footer_after_the_charge_is_cut(self):
+        markers = (
+            "Thank you for banking with us",
+            "Thank you for using Citi Alerts",
+            "This is an auto-generated message",
+            "Please do not reply",
+            "UOB EMAIL DISCLAIMER",
+            "This e-mail is confidential",
+            "If you received this email at a different address",
+        )
+        for marker in markers:
+            shown = _display(_CHARGE + "\n\n" + marker + "\nMore legal text")
+            self.assertIn(_CHARGE, shown, marker)
+            self.assertNotIn(marker, shown, marker)
+            self.assertNotIn("More legal text", shown, marker)
+
+    def test_a_footer_with_nothing_before_it_keeps_the_collapsed_mail(self):
+        shown = _display("\n\nPlease do not reply\n\n\nThis is an auto-generated message\n\n")
+        self.assertIn("Please do not reply", shown)
+        self.assertIn("auto-generated", shown)
+        self.assertNotIn("\n\n\n", shown)
+        self.assertTrue(shown.strip())
+
+    def test_a_footer_before_the_amount_does_not_hide_the_charge(self):
+        raw = "\n".join(
+            (
+                "Bank alert",
+                "Please do not reply to this email.",
+                "SGD 23.20 at SAMPLE SHOP",
+                "Thank you for banking with us.",
+                "More legal text",
+            )
+        )
+        shown = _display(raw)
+        self.assertIn("Please do not reply to this email.", shown)
+        self.assertIn("SGD 23.20 at SAMPLE SHOP", shown)
+        self.assertNotIn("Thank you for banking", shown)
+        self.assertNotIn("More legal text", shown)
+
+    def test_a_bank_mail_keeps_one_charge(self):
+        shown = _display(_LONG_MAIL)
+        self.assertIn(_CHARGE, shown)
+        self.assertEqual(shown.count("SGD 23.20"), 1)
+        self.assertNotIn("Forwarded message", shown)
+        self.assertNotIn("Thank you for banking", shown)
+        self.assertNotIn("Citi Alerts", shown)
+        self.assertNotIn("\n\n\n", shown)
+
+
+def _display(text: str) -> str:
+    from getrichbot.eval_log import display_mail_text
+
+    return display_mail_text(text)
+
+
+def _expense(
+    entry_id: str,
+    expense_date: str,
+    timestamp: str = "12:00:00",
+    description: str = "Sample cafe",
+) -> ExpenseRecord:
     return ExpenseRecord(
         row_number=2,
         entry_id=entry_id,
-        timestamp="12:00:00",
+        timestamp=timestamp,
         expense_date=expense_date,
-        month=expense_date[:7],
+        month=expense_date[:7] if expense_date else "",
         logged_by="Alex",
         raw_input="sample",
         amount=Decimal("18.50"),
         category="Food",
-        description="Sample cafe",
+        description=description,
         input_type="text",
         status="Confirmed",
         transaction_type="Expense",
+    )
+
+
+def _card(
+    entry_id: str,
+    usage_date: str,
+    timestamp: str = "12:00:00",
+    description: str = "Sample stall",
+) -> CardUsageRecord:
+    return CardUsageRecord(
+        row_number=2,
+        entry_id=entry_id,
+        timestamp=timestamp,
+        usage_date=usage_date,
+        month=usage_date[:7] if usage_date else "",
+        logged_by="Alex",
+        raw_input="sample",
+        amount=Decimal("9.00"),
+        payment_method="Sample Visa",
+        description=description,
+        usage_type="Card only",
+        status="Confirmed",
     )
 
 

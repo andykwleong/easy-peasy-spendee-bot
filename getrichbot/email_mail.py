@@ -77,7 +77,6 @@ YEN_QUESTION = "Is that JPY or CNY?"
 
 PURCHASE_SUBJECT = "uob - transaction alert"
 REFUND_SUBJECT = "your transaction has been refunded"
-STATEMENT_SUBJECT = "your estatement/eadvice is ready for viewing"
 PAYNOW_SUBJECT = "uob-paynow transfer received"
 
 _LAST4_RE = re.compile(
@@ -283,8 +282,6 @@ def decide_mail(
 ) -> EmailDecision:
     body = _prepare_mail_body(body)
     kind = classify_kind(subject, body)
-    if kind == "statement":
-        return _skip(REASON_STATEMENT)
     skipped = _skip_decision(subject, body, own_accounts, addresses)
     if skipped is not None:
         return skipped
@@ -322,8 +319,6 @@ def decide_mail(
 
 def classify_kind(subject: str, body: str) -> str:
     normalized = _normalize_subject(subject)
-    if normalized == STATEMENT_SUBJECT:
-        return "statement"
     if normalized == PURCHASE_SUBJECT:
         return "purchase"
     if normalized == REFUND_SUBJECT:

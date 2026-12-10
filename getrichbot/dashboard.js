@@ -1778,7 +1778,8 @@ function renderEmailEval(info, period) {
     return block;
   }
   const list = el("div", "eval-list");
-  missed.slice().reverse().forEach((row) => list.append(renderFailedMail(row)));
+  const newestAppended = missed.slice().reverse();
+  newestAppended.forEach((row) => list.append(renderFailedMail(row)));
   block.append(list);
   return block;
 }

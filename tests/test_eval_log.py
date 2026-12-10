@@ -280,7 +280,7 @@ class EvalWriteTests(unittest.TestCase):
         mailbox.fetch = fetch
         service.process_notification("999")
         self.assertEqual([row.category for row in writer.rows], ["Food"])
-        self.assertEqual([row[5] for row in recorded], [REASON_LOGGED, REASON_STATEMENT, REASON_NOT_FOUND])
+        self.assertEqual([row[5] for row in recorded], [REASON_LOGGED, REASON_NOT_FOUND])
         self.assertNotIn("SGD 18.50", json.dumps(recorded))
         self.assertNotIn("was made with your UOB Card", json.dumps(recorded))
 

@@ -144,7 +144,7 @@ class EmailWatchTests(unittest.TestCase):
         self.assertEqual(writer.rows[1].transaction_type, "Income")
         self.assertEqual(writer.rows[1].payment_method, "")
         self.assertEqual(writer.rows[2].description, "PayNow")
-        self.assertEqual(state.get("gmail_message_id:statement"), "ignored")
+        self.assertEqual(state.get("gmail_message_id:statement"), "skipped:statement")
         self.assertFalse(any("statement" in text.lower() for text in sent))
 
     def test_unknown_shop_is_logged_without_asking_for_a_category(self):

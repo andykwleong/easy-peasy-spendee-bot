@@ -652,6 +652,23 @@ class FakeSheets:
                 payment_method="Sample Visa",
                 payment_owner="Alex",
             ),
+            ExpenseRecord(
+                row_number=5,
+                entry_id="dd4004",
+                timestamp="07:30:00",
+                expense_date="2025-08-10",
+                month="2025-08",
+                logged_by="Alex",
+                raw_input="sample stall",
+                amount=Decimal("6.00"),
+                category="Transport",
+                description="Sample stall",
+                input_type="text",
+                status="Confirmed",
+                transaction_type="Expense",
+                payment_method="PayNow",
+                payment_owner="",
+            ),
         ]
         self.usage: list = []
         self.summary_rows: list = []
@@ -662,6 +679,7 @@ class FakeSheets:
         ]
         self.group_posts: list[str] = []
         self.eval_rows = [
+            ["2026-09-25", "sample-earlier-mail", "earlier@example.com", "Earlier mail", "fail", "no_amount", "", "", "", ""],
             ["2026-09-20", "sample-cafe-mail", "cafe@example.com", "Sample cafe", "pass", "logged", "aa1001", "Food", "keyword", "Food"],
             ["2026-09-18", "sample-market-mail", "market@example.com", "Sample market", "pass", "logged", "bb2002", "Groceries", "keyword", "Food"],
             ["2026-09-12", "sample-quiet-mail", "quiet@example.com", "Quiet note", "fail", "no_amount", "", "", "", ""],
@@ -669,7 +687,7 @@ class FakeSheets:
         from getrichbot.sheet_changes import SheetChanges
 
         self.changes = SheetChanges(frozenset({"Raw Expenses", "Card Usage"}))
-        self._next_row = 5
+        self._next_row = 6
         self.config = parse_payment_config(
             [
                 ["Payment Method", "Owner", "Type", "Cycle Type", "Cycle Start Day", "Active"],

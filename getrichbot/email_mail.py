@@ -208,6 +208,11 @@ _CITI_DUE_RE = re.compile(r"credit card\s*/\s*ready credit payment due\b", re.IG
 _CITI_PAYMENT_RE = re.compile(r"credit card\s*/\s*ready credit payment received", re.IGNORECASE)
 _NOT_PURCHASE_RE = re.compile(r"payment controls alerts|monthly spend limit", re.IGNORECASE)
 _AMEX_STATEMENT_RE = re.compile(r"your latest online statement is now ready to view", re.IGNORECASE)
+_OCBC_STATEMENT_SENDERS = ("documents@ocbc.com", "estatement@ocbc.com")
+_STATEMENT_SUBJECT_RE = re.compile(
+    r"(?<![a-z])e-statement\b|(?<![a-z])estatement\b|electronic wealth report\b",
+    re.IGNORECASE,
+)
 _AMEX_MARKETING_RE = re.compile(r"servicing mail from american express", re.IGNORECASE)
 _PURCHASE_CUE_RE = re.compile(
     r"\ba transaction of\b|\bwas charged\b|\bwas debited\b|\bcard transaction\b|"
@@ -279,7 +284,7 @@ def decide_mail(
     body = _prepare_mail_body(body)
     kind = classify_kind(subject, body)
     if kind == "statement":
-        return EmailDecision(action="ignore", kind=kind, reason=REASON_STATEMENT)
+        return _skip(REASON_STATEMENT)
     skipped = _skip_decision(subject, body, own_accounts, addresses)
     if skipped is not None:
         return skipped
@@ -839,7 +844,11 @@ def _skip_decision(
         return _skip(REASON_UNSUCCESSFUL)
     if flat.startswith("<adv>") or _host_is(addresses, _MARKETING_HOSTS) or _AMEX_MARKETING_RE.search(flat):
         return _skip(REASON_MARKETING)
-    if _AMEX_STATEMENT_RE.search(flat):
+    if (
+        _AMEX_STATEMENT_RE.search(flat)
+        or _STATEMENT_SUBJECT_RE.search(flat)
+        or _address_is(addresses, _OCBC_STATEMENT_SENDERS)
+    ):
         return _skip(REASON_STATEMENT)
     if _CITI_PAYMENT_RE.search(flat) or _BILL_PAYMENT_RE.search(text):
         return _skip(REASON_BILL_PAYMENT)
@@ -929,6 +938,14 @@ def _from_bank(addresses: tuple[str, ...]) -> bool:
     for address in addresses or ():
         host = address.split("@")[-1].casefold().strip().strip(">")
         if any(host == name or host.endswith("." + name) for name in _BANK_HOSTS):
+            return True
+    return False
+
+
+def _address_is(addresses: tuple[str, ...], senders: tuple[str, ...]) -> bool:
+    wanted = {sender.casefold() for sender in senders}
+    for address in addresses or ():
+        if str(address or "").casefold().strip() in wanted:
             return True
     return False
 

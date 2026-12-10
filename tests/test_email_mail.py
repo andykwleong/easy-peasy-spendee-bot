@@ -387,12 +387,14 @@ class EmailMailTests(unittest.TestCase):
         items = build_card_summary(config, [purchase, refund], "Me", TODAY)
         self.assertEqual(items[0].total_spend, Decimal("18.50"))
 
-    def test_statement_is_ignored(self):
+    def test_uob_statement_is_skipped(self):
         with_amount = decide(STATEMENT_SUBJECT, "Your statement total is SGD 900.00.", config_with())
         without_amount = decide(STATEMENT_SUBJECT, "Your statement is ready for viewing.", config_with())
-        self.assertEqual(with_amount.action, "ignore")
+        self.assertEqual(with_amount.action, "skip")
+        self.assertEqual(with_amount.reason, REASON_STATEMENT)
         self.assertEqual(with_amount.text, "")
-        self.assertEqual(without_amount.action, "ignore")
+        self.assertEqual(without_amount.action, "skip")
+        self.assertEqual(without_amount.reason, REASON_STATEMENT)
         self.assertEqual(without_amount.text, "")
 
     def test_bank_statements_are_skipped_and_not_failed_mail(self):

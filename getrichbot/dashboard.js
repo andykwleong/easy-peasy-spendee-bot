@@ -1778,7 +1778,8 @@ function renderEmailEval(info, period) {
     return block;
   }
   const list = el("div", "eval-list");
-  missed.forEach((row) => list.append(renderFailedMail(row)));
+  const newestAppended = missed.slice().reverse();
+  newestAppended.forEach((row) => list.append(renderFailedMail(row)));
   block.append(list);
   return block;
 }
@@ -2262,8 +2263,17 @@ function finishedAmount(input, row) {
   return cleaned;
 }
 
+function cashPaynowMethod(method) {
+  const name = String(method || "").trim().toLowerCase();
+  return name === "paynow" || name === "cash/paynow";
+}
+
 function cardLine(row) {
   if (!row.payment_method) return "No card";
+  if (cashPaynowMethod(row.payment_method)) {
+    const owner = String(row.payment_owner || row.logged_by || "").trim();
+    return owner ? "Cash/PayNow · " + owner + "’s" : "Cash/PayNow";
+  }
   const owner = row.payment_owner ? " · " + row.payment_owner + "’s" : "";
   return "Card " + row.payment_method + owner;
 }

@@ -8,7 +8,7 @@ Telegram chat is a second surface. This map does not drive it. The live bot alre
 
 - Launch the dashboard with `python3 .cursor/skills/verify-getrichbot/scripts/verify_dashboard.py launch`.
 - The page is `http://127.0.0.1:41731` unless `GETRICHBOT_VERIFY_PORT` set another port. Read the `url=` line from launch. Never substitute a public URL.
-- The fake sheet starts with `Sample cafe` (`aa1001`, Alex, Food, $18.50, Sample Visa, 20 Sep 2026), `Sample market` (`bb2002`, Sam, Groceries, $12.40, Sample Mastercard, 18 Sep 2026), and `Sample archive` (`cc3003`, Alex, Food, $4.00, Sample Visa, 14 Aug 2025). September screens list the first two. Sample archive appears when Transactions is on August 2025. It is outside the September card period and outside the August 2026 and September 2026 month table.
+- The fake sheet starts with `Sample cafe` (`aa1001`, Alex, Food, $18.50, Sample Visa, 20 Sep 2026), `Sample market` (`bb2002`, Sam, Groceries, $12.40, Sample Mastercard, 18 Sep 2026), `Sample archive` (`cc3003`, Alex, Food, $4.00, Sample Visa, 14 Aug 2025), and `Sample stall` (`dd4004`, Alex, Transport, $6.00, PayNow, blank payment owner, 10 Aug 2025). September screens list the first two. August 2025 lists Sample archive as `Card Sample Visa · Alex’s` and Sample stall as `Cash/PayNow · Alex’s`. Those August 2025 rows are outside the September card period and outside the August 2026 and September 2026 month table.
 - Alex's cards are Sample Visa (cap $100, shows 18%) and Sample Cashback (no cap). Sam's card is Sample Mastercard (cap $200, shows 6%).
 - The open month is September 2026 because the server's today is 26 Sep 2026.
 - Run `doctor` and require the first line `ok`.

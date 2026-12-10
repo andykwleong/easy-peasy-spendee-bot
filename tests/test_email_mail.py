@@ -387,13 +387,96 @@ class EmailMailTests(unittest.TestCase):
         items = build_card_summary(config, [purchase, refund], "Me", TODAY)
         self.assertEqual(items[0].total_spend, Decimal("18.50"))
 
-    def test_statement_is_ignored(self):
+    def test_uob_statement_is_skipped(self):
         with_amount = decide(STATEMENT_SUBJECT, "Your statement total is SGD 900.00.", config_with())
         without_amount = decide(STATEMENT_SUBJECT, "Your statement is ready for viewing.", config_with())
-        self.assertEqual(with_amount.action, "ignore")
+        self.assertEqual(with_amount.action, "skip")
+        self.assertEqual(with_amount.reason, REASON_STATEMENT)
         self.assertEqual(with_amount.text, "")
-        self.assertEqual(without_amount.action, "ignore")
+        self.assertEqual(without_amount.action, "skip")
+        self.assertEqual(without_amount.reason, REASON_STATEMENT)
         self.assertEqual(without_amount.text, "")
+
+    def test_bank_statements_are_skipped_and_not_failed_mail(self):
+        ocbc_charge = (
+            "SGD59.08 was charged at 14:33 on 23-Nov-26 to your card (-1234) at SAMPLE SHOP"
+        )
+        skipped = (
+            (STATEMENT_SUBJECT, "Your statement total is SGD 900.00.", "unialerts@uobgroup.com"),
+            ("Your e-Statement is ready", "Please sign in to view your statement.", "documents@ocbc.com"),
+            ("Your eStatement is ready for viewing", "No figures in this notice.", "person-a@example.com"),
+            ("Your Electronic Wealth Report", "Log in to read it.", "alerts@example.com"),
+            ("Documents for you", ocbc_charge, "estatement@ocbc.com"),
+            ("Card alert", ocbc_charge, "Documents@OCBC.com"),
+            ("Fwd: Your e-Statement is ready", ocbc_charge, "notifications@ocbc.com"),
+        )
+        for subject, body, sender in skipped:
+            with self.subTest(subject=subject, sender=sender):
+                decision = decide(subject, body, config_with(), addresses=bank_addresses(sender))
+                self.assertEqual(decision.action, "skip", subject)
+                self.assertEqual(decision.reason, REASON_STATEMENT, subject)
+                self.assertEqual(decision.text, "", subject)
+
+        service, mailbox, state, writer = service_for(config_with())
+        recorded = []
+        service.eval_log = recorded.append
+        state.set(HISTORY_KEY, "100")
+        mailbox.added = ["uob-statement", "ocbc-statement", "buy"]
+        mailbox.messages = {
+            "uob-statement": (STATEMENT_SUBJECT, "Statement total SGD 900.00", ("person-a@example.com",)),
+            "ocbc-statement": (
+                "Your e-Statement is ready",
+                "Please sign in to view your statement.",
+                ("documents@ocbc.com", "person-a@example.com"),
+            ),
+            "buy": (PURCHASE_SUBJECT, FOODPANDA_BODY, ("person-a@example.com",)),
+        }
+        service.process_notification("999")
+        self.assertEqual([row[5] for row in recorded], [REASON_LOGGED])
+        self.assertEqual([row.category for row in writer.rows], ["Food"])
+        self.assertEqual(state.get("gmail_message_id:uob-statement"), "skipped:statement")
+        self.assertEqual(state.get("gmail_message_id:ocbc-statement"), "skipped:statement")
+
+    def test_ocbc_and_uob_purchase_alerts_still_log(self):
+        ocbc_card = (
+            "SGD59.08 was charged at 14:33 on 23-Nov-26 to your card (-1234) at SAMPLE SHOP\n"
+            "See your eStatement online."
+        )
+        ocbc = decide(
+            "Card alert",
+            ocbc_card,
+            config_with(),
+            addresses=bank_addresses("notifications@ocbc.com"),
+        )
+        uob = decide(
+            PURCHASE_SUBJECT,
+            FOODPANDA_BODY,
+            config_with(),
+            addresses=bank_addresses("unialerts@uobgroup.com"),
+        )
+        paynow = decide(
+            PAYNOW_SUBJECT,
+            PAYNOW_BODY,
+            config_with(),
+            addresses=bank_addresses("unialerts@uobgroup.com"),
+        )
+        plain_statement_word = decide(
+            "Your credit card statement is ready",
+            "Please view it online.",
+            config_with(),
+            addresses=bank_addresses("statements@example.com"),
+        )
+        self.assertEqual(ocbc.action, "log")
+        self.assertEqual(ocbc.amount, Decimal("59.08"))
+        self.assertEqual(ocbc.payment_method, "UOB Sample Visa")
+        self.assertEqual(ocbc.shop, "SAMPLE SHOP")
+        self.assertEqual(uob.action, "log")
+        self.assertEqual(uob.amount, Decimal("18.50"))
+        self.assertEqual(uob.payment_method, "UOB Sample Visa")
+        self.assertEqual(paynow.action, "log")
+        self.assertEqual(paynow.category, INCOME_MISC)
+        self.assertNotEqual(plain_statement_word.reason, REASON_STATEMENT)
+        self.assertNotEqual(plain_statement_word.action, "log")
 
     def test_paynow_dividend_and_interest_are_income_misc(self):
         paynow = decide(PAYNOW_SUBJECT, PAYNOW_BODY, config_with())

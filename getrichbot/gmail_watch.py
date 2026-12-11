@@ -29,6 +29,8 @@ from getrichbot.email_mail import REASON_SHEET_UNREADABLE
 from getrichbot.email_mail import EmailDecision
 from getrichbot.email_mail import INCOME_MISC
 from getrichbot.email_mail import SINGAPORE_TZ
+from getrichbot.email_mail import as_singapore
+from getrichbot.email_mail import is_amex_mail
 from getrichbot.email_mail import _entry_id
 from getrichbot.email_mail import build_expense_row
 from getrichbot.email_mail import email_logged_text
@@ -714,7 +716,8 @@ class EmailService:
         sender = fetched[3] if len(fetched) > 3 else ""
         if not sender and addresses:
             sender = str(addresses[0])
-        decision = self._decide(subject, body, addresses)
+        logged_at = self._amex_logged_at(addresses, fetched)
+        decision = self._decide(subject, body, addresses, logged_at)
         if decision.action == "skip":
             self.state.set(_message_key(message_id), skip_marker(decision.reason))
             return []
@@ -728,6 +731,7 @@ class EmailService:
                 reason=REASON_UNKNOWN,
                 body=body,
                 addresses=addresses,
+                logged_at=logged_at,
             )
             return []
         if decision.action == "ignore":
@@ -740,6 +744,7 @@ class EmailService:
                 reason=decision.reason or REASON_NOT_WRITTEN,
                 body=body,
                 addresses=addresses,
+                logged_at=logged_at,
             )
             return []
         if decision.action == "ask":
@@ -758,6 +763,7 @@ class EmailService:
                 reason=decision.reason or REASON_NOT_WRITTEN,
                 body=body,
                 addresses=addresses,
+                logged_at=logged_at,
             )
             return [decision.text] if decision.text else []
         if decision.action == "reverse":
@@ -783,6 +789,7 @@ class EmailService:
                 reason=reason,
                 body=body,
                 addresses=addresses,
+                logged_at=logged_at,
             )
             return [text] if text else []
         if decision.action == "log":
@@ -834,6 +841,7 @@ class EmailService:
                 reason=REASON_NO_INCOME_MISC,
                 body=body,
                 addresses=addresses,
+                logged_at=decision.logged_at,
             )
             return (
                 "I have not logged this. The sheet has no category named exactly "
@@ -868,6 +876,7 @@ class EmailService:
             purchase=outcome.logged and decision.kind == "purchase",
             body=body,
             addresses=addresses,
+            logged_at=decision.logged_at,
         )
         return text
 
@@ -886,6 +895,7 @@ class EmailService:
         purchase: bool = False,
         body: str = "",
         addresses: tuple[str, ...] = (),
+        logged_at: datetime | None = None,
     ) -> None:
         """Append one Eval Log row. A failed append is logged and does not stop the mail."""
         writer = self.eval_log
@@ -911,13 +921,13 @@ class EmailService:
             return
         if reason and reason not in DIAGNOSE_REASONS:
             return
-        self._enqueue_diagnosis(message_id, subject, body, addresses, reason)
+        self._enqueue_diagnosis(message_id, subject, body, addresses, reason, logged_at)
 
     def open_unlogged(self, message_id: str) -> dict:
         if not valid_message_id(message_id):
             return {"ok": False, "message": "I could not read that mail."}
         try:
-            subject, body, addresses = self._fetched_parts(message_id)
+            subject, body, addresses, logged_at = self._fetched_parts(message_id)
         except Exception as exc:
             if _is_not_found(exc) or isinstance(exc, KeyError):
                 LOGGER.info("Gmail message %s is no longer in the mailbox.", message_id)
@@ -927,7 +937,7 @@ class EmailService:
         if not (body or "").strip():
             return {"ok": False, "message": MAIL_GONE}
         reason = self._eval_reason(message_id)
-        outcome = self._ensure_diagnosis(message_id, subject, body, addresses, reason)
+        outcome = self._ensure_diagnosis(message_id, subject, body, addresses, reason, logged_at)
         prompt = ""
         if outcome.diagnosis is not None:
             public = outcome.diagnosis.eval_page_fields()
@@ -981,7 +991,7 @@ class EmailService:
             self._send_notice_once(message_id, diagnosis)
             return DiagnosisSettle(True, "Already approved. I did not log it again.")
         try:
-            _subject, body, _addresses = self._fetched_parts(message_id)
+            _subject, body, addresses, logged_at = self._fetched_parts(message_id)
         except Exception as exc:
             if _is_not_found(exc) or isinstance(exc, KeyError):
                 LOGGER.info("Gmail message %s is no longer in the mailbox.", message_id)
@@ -996,6 +1006,9 @@ class EmailService:
         except Exception:
             LOGGER.exception("Could not read cards or categories before approval.")
             return DiagnosisSettle(False, "I could not read the sheet, so I did not log it.")
+        if logged_at is not None and diagnosis.proposal is not None:
+            day = as_singapore(logged_at).date().isoformat()
+            diagnosis = replace(diagnosis, proposal=replace(diagnosis.proposal, expense_date=day))
         reviewed = recheck_stored_proposal(
             diagnosis,
             mask_card_digits(body),
@@ -1014,7 +1027,13 @@ class EmailService:
         exists, readable = self._entry_state(entry_id)
         if not readable:
             return DiagnosisSettle(False, "I could not read the sheet, so I did not log it.")
-        row = expense_row_for(claimed, chat_id=self.config.chat_id, now=self._now())
+        row = expense_row_for(
+            claimed,
+            chat_id=self.config.chat_id,
+            now=self._now(),
+            logged_at=logged_at,
+            addresses=addresses,
+        )
         if row is None:
             return DiagnosisSettle(False, "I will not log this mail.")
         if exists:
@@ -1041,8 +1060,16 @@ class EmailService:
         self._save_diagnosis(message_id, replace(diagnosis, status=STATUS_DISMISSED, approve=False))
         return DiagnosisSettle(True, "Dismissed. I did not log this mail.")
 
-    def _enqueue_diagnosis(self, message_id: str, subject: str, body: str, addresses: tuple[str, ...], reason: str) -> None:
-        self._diagnosis_queue.put((message_id, subject, body, tuple(addresses), reason))
+    def _enqueue_diagnosis(
+        self,
+        message_id: str,
+        subject: str,
+        body: str,
+        addresses: tuple[str, ...],
+        reason: str,
+        logged_at: datetime | None = None,
+    ) -> None:
+        self._diagnosis_queue.put((message_id, subject, body, tuple(addresses), reason, logged_at))
         self._ensure_diagnosis_worker()
 
     def _ensure_diagnosis_worker(self) -> None:
@@ -1058,24 +1085,41 @@ class EmailService:
         while True:
             item = self._diagnosis_queue.get()
             try:
-                message_id, subject, body, addresses, reason = item
-                self._ensure_diagnosis(message_id, subject, body, addresses, reason)
+                message_id, subject, body, addresses, reason = item[:5]
+                logged_at = item[5] if len(item) > 5 else None
+                self._ensure_diagnosis(message_id, subject, body, addresses, reason, logged_at)
             except Exception:
                 LOGGER.exception("Could not diagnose an unlogged mail. Nothing extra was logged.")
             finally:
                 self._diagnosis_queue.task_done()
 
-    def _ensure_diagnosis(self, message_id: str, subject: str, body: str, addresses: tuple[str, ...], reason: str) -> DiagnosisOutcome:
+    def _ensure_diagnosis(
+        self,
+        message_id: str,
+        subject: str,
+        body: str,
+        addresses: tuple[str, ...],
+        reason: str,
+        logged_at: datetime | None = None,
+    ) -> DiagnosisOutcome:
         with self._diagnosis_lock:
-            return self._ensure_diagnosis_now(message_id, subject, body, addresses, reason)
+            return self._ensure_diagnosis_now(message_id, subject, body, addresses, reason, logged_at)
 
-    def _ensure_diagnosis_now(self, message_id: str, subject: str, body: str, addresses: tuple[str, ...], reason: str) -> DiagnosisOutcome:
+    def _ensure_diagnosis_now(
+        self,
+        message_id: str,
+        subject: str,
+        body: str,
+        addresses: tuple[str, ...],
+        reason: str,
+        logged_at: datetime | None = None,
+    ) -> DiagnosisOutcome:
         existing = self._load_diagnosis(message_id)
         if existing is not None:
             return DiagnosisOutcome(existing, "")
         if not self.diagnosis_enabled:
             return DiagnosisOutcome(None, "")
-        outcome = self._run_diagnosis(subject, body, addresses, reason)
+        outcome = self._run_diagnosis(subject, body, addresses, reason, logged_at)
         if outcome.diagnosis is not None:
             try:
                 self._save_diagnosis(message_id, outcome.diagnosis)
@@ -1084,7 +1128,14 @@ class EmailService:
                 return DiagnosisOutcome(None, OPENAI_UNAVAILABLE)
         return outcome
 
-    def _run_diagnosis(self, subject: str, body: str, addresses: tuple[str, ...], reason: str) -> DiagnosisOutcome:
+    def _run_diagnosis(
+        self,
+        subject: str,
+        body: str,
+        addresses: tuple[str, ...],
+        reason: str,
+        logged_at: datetime | None = None,
+    ) -> DiagnosisOutcome:
         def ask(text: str, categories: tuple[str, ...]):
             if self.ask_model is None:
                 raise RuntimeError("The model is not configured.")
@@ -1113,6 +1164,7 @@ class EmailService:
             stop_keyword=getattr(self.context, "stop_shop_keyword", None),
             fx_fetch=self.fx_fetch,
             own_accounts=self._own_accounts(),
+            logged_at=logged_at,
         )
 
     def _finish(self, message_id: str, diagnosis: Diagnosis, text: str, *, tell: bool) -> None:
@@ -1177,12 +1229,20 @@ class EmailService:
                 return row.reason
         return ""
 
-    def _fetched_parts(self, message_id: str) -> tuple[str, str, tuple[str, ...]]:
+    def _amex_logged_at(self, addresses: tuple[str, ...], fetched) -> datetime | None:
+        if not is_amex_mail(tuple(addresses)):
+            return None
+        received = fetched[4] if len(fetched) > 4 else None
+        if isinstance(received, datetime):
+            return as_singapore(received)
+        return self._now()
+
+    def _fetched_parts(self, message_id: str):
         fetched = self.mailbox.fetch(message_id)
         subject = str(fetched[0] if fetched else "")
         body = str(fetched[1] if len(fetched) > 1 else "")
         addresses = tuple(fetched[2]) if len(fetched) > 2 else ()
-        return subject, body, addresses
+        return subject, body, addresses, self._amex_logged_at(addresses, fetched)
 
     def _load_diagnosis(self, message_id: str) -> Diagnosis | None:
         if not valid_message_id(message_id):
@@ -1202,7 +1262,13 @@ class EmailService:
         fetched = self.mailbox.fetch(message_id)
         return str(fetched[1] if len(fetched) > 1 else "")
 
-    def _decide(self, subject: str, body: str, addresses: tuple[str, ...]) -> EmailDecision:
+    def _decide(
+        self,
+        subject: str,
+        body: str,
+        addresses: tuple[str, ...],
+        logged_at: datetime | None = None,
+    ) -> EmailDecision:
         try:
             methods = tuple(self.context.methods())
             categories = tuple(self.context.categories())
@@ -1229,6 +1295,7 @@ class EmailService:
             expense_records=getattr(self.context, "expense_records", None),
             stop_keyword=getattr(self.context, "stop_shop_keyword", None),
             own_accounts=self._own_accounts(),
+            logged_at=logged_at,
         )
 
     def _remember_fx(self, message_id: str, decision: EmailDecision) -> None:
@@ -1251,6 +1318,7 @@ class EmailService:
             "payment_owner": decision.payment_owner,
             "payment_channel": decision.payment_channel,
             "with_fee": (decision.payment_method or "").casefold() != "paynow",
+            "logged_at": decision.logged_at.isoformat() if decision.logged_at else "",
         }
         self.state.set(FX_HOLD_KEY, json.dumps(payload))
 
@@ -1279,8 +1347,9 @@ class EmailService:
         return None
 
     def _finish_fx_hold(self, payload: dict, currency: str, typed_sgd: Decimal | None) -> str | None:
+        logged_at = _parsed_clock(payload.get("logged_at"))
         try:
-            when = date.fromisoformat(str(payload.get("date") or ""))
+            when = logged_at.date() if logged_at is not None else date.fromisoformat(str(payload.get("date") or ""))
             original = Decimal(str(payload.get("amount") or "0"))
         except (ValueError, InvalidOperation):
             return None
@@ -1341,6 +1410,7 @@ class EmailService:
             fx_note=note,
             original_amount=original,
             original_currency=original_currency,
+            logged_at=logged_at,
         )
         row = build_expense_row(decision, chat_id=self.config.chat_id, now=self._now())
         outcome = self.writer(row)
@@ -1742,6 +1812,17 @@ def _decimal(value) -> Decimal | None:
         return Decimal(str(value))
     except Exception:
         return None
+
+
+def _parsed_clock(value) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return as_singapore(parsed)
 
 
 def _date(value) -> date | None:

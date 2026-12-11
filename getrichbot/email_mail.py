@@ -4,9 +4,11 @@ import logging
 import re
 import uuid
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import date
 from datetime import datetime
 from datetime import time
+from datetime import timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -261,6 +263,7 @@ class EmailDecision:
     fx_hold: str = ""
     original_amount: Decimal | None = None
     original_currency: str = ""
+    logged_at: datetime | None = None
 
 
 def decide_mail(
@@ -279,6 +282,7 @@ def decide_mail(
     stop_keyword=None,
     fx_fetch=None,
     own_accounts: HouseholdAccounts | None = None,
+    logged_at: datetime | None = None,
 ) -> EmailDecision:
     body = _prepare_mail_body(body)
     kind = classify_kind(subject, body)
@@ -286,9 +290,17 @@ def decide_mail(
     if skipped is not None:
         return skipped
     if kind in {"refund", "paynow", "dividend", "interest"}:
-        return _income_decision(kind, body, addresses, forwarders, categories, today)
+        return _stamp(
+            _income_decision(kind, body, addresses, forwarders, categories, today),
+            addresses,
+            logged_at,
+        )
     if _is_received_transfer(subject, body):
-        return _income_decision("paynow", body, addresses, forwarders, categories, today)
+        return _stamp(
+            _income_decision("paynow", body, addresses, forwarders, categories, today),
+            addresses,
+            logged_at,
+        )
     if _REVERSAL_RE.search(body or ""):
         return _reversal_decision(body, today, fx_fetch=fx_fetch)
     purchase = _purchase_decision(
@@ -304,9 +316,10 @@ def decide_mail(
         expense_records=expense_records,
         stop_keyword=stop_keyword,
         fx_fetch=fx_fetch,
+        logged_at=logged_at,
     )
     if purchase.action == "log":
-        return purchase
+        return _stamp(purchase, addresses, logged_at)
     if kind == "salary":
         return EmailDecision(
             action="ask",
@@ -314,7 +327,7 @@ def decide_mail(
             text="This looks like salary. I have not logged it. Type income in the chat if you want it recorded.",
             reason=REASON_SALARY,
         )
-    return purchase
+    return _stamp(purchase, addresses, logged_at)
 
 
 def classify_kind(subject: str, body: str) -> str:
@@ -371,12 +384,15 @@ def build_expense_row(
     now: datetime,
     entry_id: str = "",
 ) -> ExpenseRow:
-    expense_date = decision.expense_date or now.date()
-    timestamp = datetime.combine(
-        expense_date,
-        time(hour=now.hour, minute=now.minute, second=now.second),
-        SINGAPORE_TZ,
-    )
+    if decision.logged_at is not None:
+        timestamp = as_singapore(decision.logged_at)
+    else:
+        expense_date = decision.expense_date or now.date()
+        timestamp = datetime.combine(
+            expense_date,
+            time(hour=now.hour, minute=now.minute, second=now.second),
+            SINGAPORE_TZ,
+        )
     income = decision.category.casefold().startswith("income -")
     if decision.kind == "purchase":
         description = decision.shop or decision.description or ""
@@ -485,6 +501,7 @@ def _purchase_decision(
     expense_records=None,
     stop_keyword=None,
     fx_fetch=None,
+    logged_at: datetime | None = None,
 ) -> EmailDecision:
     clause = _first_purchase_clause(body) or _shop_before_date(body)
     if clause is None:
@@ -501,6 +518,9 @@ def _purchase_decision(
         shop = clause.shop
         expense_date = clause.expense_date
         sentence = clause.sentence
+    clock = _amex_clock(addresses, logged_at)
+    if clock is not None:
+        expense_date = clock.date()
     hit = _one_purchase_hit(body, sentence)
     if _is_bank_account_payment(body):
         return _bank_account_decision(
@@ -927,6 +947,36 @@ def _known_account_payment(body: str) -> bool:
         if from_parties and to_parties:
             return True
     return False
+
+
+_AMEX_HOST = "americanexpress.com"
+
+
+def is_amex_mail(addresses: tuple[str, ...]) -> bool:
+    for address in addresses or ():
+        host = str(address or "").split("@")[-1].casefold().strip().strip(">")
+        if host == _AMEX_HOST or host.endswith("." + _AMEX_HOST):
+            return True
+    return False
+
+
+def as_singapore(when: datetime) -> datetime:
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.astimezone(SINGAPORE_TZ)
+
+
+def _amex_clock(addresses: tuple[str, ...], logged_at: datetime | None) -> datetime | None:
+    if logged_at is None or not is_amex_mail(addresses):
+        return None
+    return as_singapore(logged_at)
+
+
+def _stamp(decision: EmailDecision, addresses: tuple[str, ...], logged_at: datetime | None) -> EmailDecision:
+    clock = _amex_clock(addresses, logged_at)
+    if clock is None or decision.action in {"skip", "reverse"}:
+        return decision
+    return replace(decision, expense_date=clock.date(), logged_at=clock)
 
 
 def _from_bank(addresses: tuple[str, ...]) -> bool:

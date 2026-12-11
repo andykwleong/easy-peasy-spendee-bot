@@ -17,7 +17,7 @@ DASHBOARD_CSS = ROOT / "getrichbot" / "dashboard.css"
 
 EDITOR_CONTROLS = ("Category", "Title", "Amount", "Card", "Channel", "Claim", "Save", "Close")
 SHEET_ERROR = "I could not read the Google Sheet just now. Nothing was changed. Try again in a moment."
-TIMEOUT_ERROR = "That save took too long. Nothing was changed."
+TIMEOUT_ERROR = "That save took too long. Refresh to check whether it saved."
 
 HARNESS = r"""<!DOCTYPE html>
 <html>
@@ -50,6 +50,16 @@ HARNESS = r"""<!DOCTYPE html>
     let lastEdit = null;
     window.fetch = function (url, opts) {
       const target = String(url);
+      if (target.indexOf("/api/dashboard/delete") !== -1) {
+        const requested = opts && opts.body ? JSON.parse(opts.body) : {};
+        const body = JSON.parse(JSON.stringify(state.payload));
+        body.ok = true;
+        body.recent = (body.recent || []).filter(function (row) { return row.id !== requested.id; });
+        return Promise.resolve(new Response(JSON.stringify(body), {
+          status: 200,
+          headers: {"Content-Type": "application/json"}
+        }));
+      }
       if (target.indexOf("/api/dashboard/edit") === -1) {
         return Promise.reject(new Error("unexpected " + target));
       }
@@ -226,6 +236,45 @@ HARNESS = r"""<!DOCTYPE html>
       return false;
     }
 
+    function staleSaved(patch) {
+      const body = JSON.parse(JSON.stringify(state.payload));
+      body.ok = true;
+      body.message = "Saved.";
+      Object.assign(body.recent[0], patch);
+      return body;
+    }
+
+    function saveSnapshot() {
+      const category = document.querySelector('#tx-aa1001 select[aria-label="Category"]');
+      const shop = document.querySelector("#tx-aa1001 .merchant");
+      return {
+        saving: state.saving ? state.saving.id : null,
+        savingText: (document.body.innerText || "").indexOf("Saving") !== -1,
+        cafeThere: !!document.getElementById("tx-aa1001"),
+        marketThere: !!document.getElementById("tx-bb2002"),
+        editingId: state.editingId,
+        cafeOpen: !!document.querySelector("#tx-aa1001 .edit-box"),
+        marketOpen: !!document.querySelector("#tx-bb2002 .edit-box"),
+        category: category ? category.value : "",
+        cafeShop: shop ? shop.textContent : ""
+      };
+    }
+
+    async function deleteShop(shop) {
+      const opener = [...document.querySelectorAll("button")].find(function (el) {
+        return (el.getAttribute("aria-label") || "") === "Delete " + shop;
+      });
+      if (!opener) throw new Error("no delete button for " + shop);
+      opener.click();
+      const confirm = [...document.querySelectorAll("button")].find(function (el) {
+        return el.classList.contains("danger") && !el.classList.contains("danger-text");
+      });
+      if (!confirm) throw new Error("no confirm delete");
+      confirm.click();
+      const closed = await waitFor(function () { return !document.querySelector(".modal"); });
+      if (!closed) throw new Error("delete dialog stayed open");
+    }
+
     function pick(selector, value) {
       const select = document.querySelector(selector);
       select.focus();
@@ -316,6 +365,37 @@ HARNESS = r"""<!DOCTYPE html>
         await waitFor(function () { return !document.querySelector("#tx-aa1001 .edit-box"); });
       }
       out.saveAfter = read();
+
+      await setup();
+      pick('#tx-aa1001 select[aria-label="Category"]', "Groceries");
+      const staleOther = staleSaved({category: "Groceries"});
+      await deleteShop("Sample market");
+      respond(200, staleOther);
+      out.deleteOtherWait = await waitFor(function () { return !state.saving; });
+      out.deleteOther = saveSnapshot();
+
+      await setup();
+      pick('#tx-aa1001 select[aria-label="Category"]', "Groceries");
+      const staleSame = staleSaved({category: "Groceries"});
+      await deleteShop("Sample cafe");
+      respond(200, staleSame);
+      out.deleteSameWait = await waitFor(function () { return !state.saving; });
+      out.deleteSame = saveSnapshot();
+
+      await setup();
+      const switchTitle = document.querySelector('#tx-aa1001 input[aria-label="Title"]');
+      switchTitle.value = "Night market";
+      const switchSave = [...document.querySelectorAll("#tx-aa1001 button")].find(function (el) {
+        return (el.textContent || "").trim() === "Save";
+      });
+      switchSave.click();
+      const otherFix = [...document.querySelectorAll("#tx-bb2002 button")].find(function (el) {
+        return (el.textContent || "").trim() === "Fix tagging";
+      });
+      otherFix.click();
+      respond(200, staleSaved({description: "Night market"}));
+      out.switchWait = await waitFor(function () { return !state.saving; });
+      out.switchAfter = saveSnapshot();
       return out;
     }
 
@@ -575,6 +655,30 @@ class FixTaggingSaveUiTests(unittest.TestCase):
         self.assertTrue(_control(during, "Save")["disabled"])
         self.assertFalse(after["editorOpen"], json.dumps(after, indent=2))
         self.assertEqual(after["shop"], "Night market")
+
+    def test_delete_during_a_save_clears_saving(self) -> None:
+        other = self.result["deleteOther"]
+        same = self.result["deleteSame"]
+        self.assertTrue(self.result["deleteOtherWait"], json.dumps(other, indent=2))
+        self.assertIsNone(other["saving"])
+        self.assertFalse(other["savingText"])
+        self.assertFalse(other["marketThere"])
+        self.assertTrue(other["cafeThere"])
+        self.assertEqual(other["category"], "Food")
+        self.assertTrue(self.result["deleteSameWait"], json.dumps(same, indent=2))
+        self.assertIsNone(same["saving"])
+        self.assertFalse(same["savingText"])
+        self.assertFalse(same["cafeThere"])
+        self.assertTrue(same["marketThere"])
+
+    def test_save_does_not_close_a_different_open_row(self) -> None:
+        after = self.result["switchAfter"]
+        self.assertTrue(self.result["switchWait"], json.dumps(after, indent=2))
+        self.assertEqual(after["editingId"], "bb2002")
+        self.assertTrue(after["marketOpen"])
+        self.assertFalse(after["cafeOpen"])
+        self.assertIsNone(after["saving"])
+        self.assertEqual(after["cafeShop"], "Night market")
 
 
 if __name__ == "__main__":

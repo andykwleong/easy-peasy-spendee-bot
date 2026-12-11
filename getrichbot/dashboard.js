@@ -1325,7 +1325,8 @@ async function saveEdit(row, field, value, owner, closeOnSuccess) {
     field: field,
     value: value,
     owner: owner || "",
-    closeOnSuccess: Boolean(closeOnSuccess)
+    closeOnSuccess: Boolean(closeOnSuccess),
+    seq: seq
   };
   state.savedNote = "";
   state.saveError = "";
@@ -1366,19 +1367,22 @@ async function saveEdit(row, field, value, owner, closeOnSuccess) {
     state.payload = body;
     state.saveError = "";
     state.savedNote = close ? "" : (body.message || "Saved.");
-    if (close) state.editingId = "";
+    if (close && state.editingId === row.id) state.editingId = "";
     keepScroll(() => render());
   } catch (error) {
     if (seq !== state.loadSeq) return;
     state.saving = null;
     state.savedNote = "";
     state.saveError = error && error.name === "AbortError"
-      ? "That save took too long. Nothing was changed."
+      ? "That save took too long. Refresh to check whether it saved."
       : ERROR_TEXT.sheet;
     keepScroll(() => render());
   } finally {
     window.clearTimeout(timer);
-    if (seq === state.loadSeq) state.saving = null;
+    if (state.saving && state.saving.seq === seq) {
+      state.saving = null;
+      keepScroll(() => render());
+    }
     wakeWatch();
   }
 }

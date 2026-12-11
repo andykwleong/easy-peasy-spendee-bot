@@ -8,6 +8,9 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 
 from google.auth import jwt as google_jwt
 from google.auth.transport import requests as google_requests
@@ -16,6 +19,7 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
 from getrichbot.email_mail import addresses_in_text
+from getrichbot.email_mail import as_singapore
 
 LOGGER = logging.getLogger(__name__)
 _HTML_HEAD_RE = re.compile(r"(?is)<head\b[^>]*>.*?</head>")
@@ -69,6 +73,7 @@ class FetchedMail:
     body: str
     addresses: tuple[str, ...]
     sender: str = ""
+    received_at: datetime | None = None
 
 
 class GmailApiMailbox:
@@ -137,10 +142,10 @@ class GmailApiMailbox:
         )
         return [str(item.get("id")) for item in response.get("messages", []) if item.get("id")]
 
-    def fetch(self, message_id: str) -> tuple[str, str, tuple[str, ...]]:
+    def fetch(self, message_id: str) -> tuple[str, str, tuple[str, ...], str, datetime | None]:
         message = self._gmail().users().messages().get(userId="me", id=message_id, format="full").execute()
         fetched = parse_gmail_message(message)
-        return fetched.subject, fetched.body, fetched.addresses, fetched.sender
+        return fetched.subject, fetched.body, fetched.addresses, fetched.sender, fetched.received_at
 
     def _gmail(self):
         if self._service is None:
@@ -223,7 +228,39 @@ def parse_gmail_message(message: dict) -> FetchedMail:
         body=_plain_text(payload),
         addresses=addresses,
         sender=_header(headers, "From"),
+        received_at=_received_at(message, headers),
     )
+
+
+def _received_at(message: dict, headers: list) -> datetime | None:
+    parsed = _parse_date_header(_header(headers, "Date"))
+    if parsed is None:
+        parsed = _parse_internal_date(message.get("internalDate"))
+    if parsed is None:
+        return None
+    return as_singapore(parsed)
+
+
+def _parse_date_header(value: str) -> datetime | None:
+    if not value.strip():
+        return None
+    try:
+        return parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError, IndexError):
+        return None
+
+
+def _parse_internal_date(raw: object) -> datetime | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        millis = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    try:
+        return datetime.fromtimestamp(millis / 1000, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def verify_pubsub_token(token: str, audience: str, expected_email: str | None) -> bool:

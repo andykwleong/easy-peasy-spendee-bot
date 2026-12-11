@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import date
+from datetime import datetime
 from decimal import Decimal
 from decimal import InvalidOperation
 from typing import NamedTuple
@@ -23,9 +24,11 @@ from getrichbot.email_mail import _EMAIL_RE
 from getrichbot.email_mail import _is_bank_account_payment
 from getrichbot.email_mail import _last4s
 from getrichbot.email_mail import _logged_by
+from getrichbot.email_mail import as_singapore
 from getrichbot.email_mail import build_expense_row
 from getrichbot.email_mail import choose_channel
 from getrichbot.email_mail import decide_mail
+from getrichbot.email_mail import is_amex_mail
 from getrichbot.email_mail import match_cards_by_last4
 from getrichbot.eval_log import EVAL_HEADERS
 from getrichbot.eval_log import limit_mail_text
@@ -337,6 +340,7 @@ def diagnose_unlogged(
     stop_keyword=None,
     fx_fetch=None,
     own_accounts=None,
+    logged_at: datetime | None = None,
 ) -> DiagnosisOutcome:
     if not (body or "").strip():
         return DiagnosisOutcome(None, MAIL_GONE)
@@ -359,6 +363,7 @@ def diagnose_unlogged(
             stop_keyword=stop_keyword,
             fx_fetch=fx_fetch,
             own_accounts=own_accounts,
+            logged_at=logged_at,
         )
     except Exception:
         return DiagnosisOutcome(None, OPENAI_UNAVAILABLE)
@@ -381,8 +386,15 @@ def diagnose_unlogged(
         read = ask_model(scrub_text(masked), tuple(categories))
     except Exception:
         return DiagnosisOutcome(None, OPENAI_UNAVAILABLE)
+    if not isinstance(read, dict):
+        read = {}
+    if logged_at is not None and is_amex_mail(addresses):
+        read = dict(read)
+        day = as_singapore(logged_at).date().isoformat()
+        read["expense_date"] = day
+        read["date"] = day
     diagnosis = _from_model(
-        read if isinstance(read, dict) else {},
+        read,
         reason_code=reason_code,
         mail_text=masked,
         addresses=addresses,
@@ -444,13 +456,23 @@ def recheck_stored_proposal(
     )
 
 
-def expense_row_for(diagnosis: Diagnosis, *, chat_id: int | str, now) -> ExpenseRow | None:
+def expense_row_for(
+    diagnosis: Diagnosis,
+    *,
+    chat_id: int | str,
+    now,
+    logged_at: datetime | None = None,
+    addresses: tuple[str, ...] = (),
+) -> ExpenseRow | None:
     proposal = diagnosis.proposal
     if proposal is None or not proposal.entry_id or not proposal.sgd_amount:
         return None
+    clock = None
+    if logged_at is not None and is_amex_mail(tuple(addresses)):
+        clock = as_singapore(logged_at)
     try:
         amount = Decimal(proposal.sgd_amount)
-        expense_date = date.fromisoformat(proposal.expense_date)
+        expense_date = clock.date() if clock is not None else date.fromisoformat(proposal.expense_date)
     except (InvalidOperation, ValueError):
         return None
     decision = EmailDecision(
@@ -467,6 +489,7 @@ def expense_row_for(diagnosis: Diagnosis, *, chat_id: int | str, now) -> Expense
         payment_channel=proposal.payment_channel,
         description=proposal.shop,
         fx_note=proposal.fx_note,
+        logged_at=clock,
     )
     return build_expense_row(decision, chat_id=chat_id, now=now, entry_id=proposal.entry_id)
 

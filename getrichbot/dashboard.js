@@ -16,6 +16,7 @@ const state = {
   missingCategory: false,
   editingId: "",
   savedNote: "",
+  saveError: "",
   pendingDelete: null,
   deleteError: "",
   deleting: false,
@@ -206,6 +207,7 @@ async function loginWithWidget(user) {
   state.deleting = false;
   state.view = "recent";
   state.saving = null;
+  state.saveError = "";
   state.expenseText = "";
   state.expenseReplies = [];
   state.expenseBusy = false;
@@ -223,6 +225,7 @@ async function logout() {
   state.deleteError = "";
   state.deleting = false;
   state.saving = null;
+  state.saveError = "";
   state.loading = false;
   state.refreshNote = "";
   state.recentQuery = "";
@@ -339,6 +342,7 @@ function render() {
   const liveExpense = document.querySelector('input[aria-label="Expense text"]');
   const expenseFocused = !!liveExpense && document.activeElement === liveExpense;
   const expenseCaret = expenseFocused ? liveExpense.selectionStart : null;
+  const editorFocus = captureEditorFocus();
   app.replaceChildren();
   const shell = el("div");
   shell.append(renderTop());
@@ -355,6 +359,7 @@ function render() {
   if (state.pendingDelete) shell.append(renderDeletePopup());
   app.append(shell);
   restoreExpenseFocus(expenseFocused, expenseCaret);
+  restoreEditorFocus(editorFocus);
   wakeWatch();
 }
 
@@ -365,6 +370,31 @@ function restoreExpenseFocus(focused, caret) {
   input.focus();
   const pos = caret == null ? input.value.length : Math.min(caret, input.value.length);
   input.setSelectionRange(pos, pos);
+}
+
+function captureEditorFocus() {
+  const active = document.activeElement;
+  if (!active || !active.closest) return null;
+  const article = active.closest("article");
+  if (!article || !article.id || !article.querySelector(".edit-box")) return null;
+  return { articleId: article.id, label: active.getAttribute("aria-label") || "" };
+}
+
+function restoreEditorFocus(saved) {
+  if (!saved) return;
+  const article = document.getElementById(saved.articleId);
+  if (!article) return;
+  const box = article.querySelector(".edit-box");
+  let target = null;
+  if (saved.label) {
+    article.querySelectorAll("[aria-label]").forEach((node) => {
+      if (!target && node.getAttribute("aria-label") === saved.label && !node.disabled) target = node;
+    });
+  }
+  if (!target) target = box;
+  if (!target || !target.focus) return;
+  if (target === box) box.tabIndex = -1;
+  target.focus({ preventScroll: true });
 }
 
 function renderTop() {
@@ -771,13 +801,16 @@ function renderTransaction(row) {
   const fix = el("button", "text-btn", open ? "Save" : "Fix tagging");
   fix.type = "button";
   fix.setAttribute("aria-expanded", String(open));
+  if (open && state.saving && state.saving.id === row.id) fix.disabled = true;
   fix.addEventListener("click", () => {
     if (!open) {
       state.editingId = row.id;
       state.savedNote = "";
+      state.saveError = "";
       render();
       return;
     }
+    if (state.saving && state.saving.id === row.id) return;
     const article = fix.closest("article");
     const titleInput = article.querySelector('input[aria-label="Title"]');
     const title = finishedTitle(titleInput, row);
@@ -786,25 +819,28 @@ function renderTransaction(row) {
       const typed = titleInput.value.trim();
       if (!typed) {
         state.savedNote = "Type a title. An empty title was not saved.";
+        state.saveError = "";
         render();
         return;
       }
       if (typed.length > 80) {
         state.savedNote = "A title can be 80 characters at most. Nothing was saved.";
+        state.saveError = "";
         render();
         return;
       }
     }
-    state.editingId = "";
-    state.savedNote = "";
     if (title) {
-      saveEdit(row, "title", title);
+      saveEdit(row, "title", title, "", true);
       return;
     }
     if (amount) {
-      saveEdit(row, "amount", amount);
+      saveEdit(row, "amount", amount, "", true);
       return;
     }
+    state.editingId = "";
+    state.savedNote = "";
+    state.saveError = "";
     render();
   });
   actions.append(fix);
@@ -817,13 +853,16 @@ function closeFixButton() {
   const close = el("button", "text-btn", "X");
   close.type = "button";
   close.setAttribute("aria-label", "Close");
+  if (state.saving && state.saving.id === state.editingId) close.disabled = true;
   close.addEventListener("mousedown", (event) => {
     // Keep the amount field from blurring, which would save it.
     event.preventDefault();
   });
   close.addEventListener("click", () => {
+    if (state.saving && state.saving.id === state.editingId) return;
     state.editingId = "";
     state.savedNote = "";
+    state.saveError = "";
     render();
   });
   return close;
@@ -960,6 +999,10 @@ async function confirmDelete() {
 
 function renderEditor(row) {
   const box = el("div", "edit-box");
+  if (rowSaving(row)) {
+    box.setAttribute("aria-busy", "true");
+    box.tabIndex = -1;
+  }
   const back = backToMonthButton(row);
   if (back) box.append(back);
   const fields = fieldsFor(row);
@@ -977,7 +1020,8 @@ function renderEditor(row) {
     const channel = editChannel(row);
     if (channel) box.append(channel);
   }
-  if (state.savedNote) box.append(el("p", "saved-note", state.savedNote));
+  if (state.saveError) box.append(el("p", "save-error", state.saveError));
+  else if (state.savedNote) box.append(el("p", "saved-note", state.savedNote));
   return box;
 }
 
@@ -988,18 +1032,22 @@ function fieldsFor(row) {
 }
 
 function categoryEditor(row) {
-  const select = buildSelect("Category", categoryChoices(row), row.category, (value) => {
+  const current = pendingField(row, "category", row.category);
+  const select = buildSelect("Category", categoryChoices(row), current, (value) => {
     if (value !== row.category) saveEdit(row, "category", value);
   });
-  if (row.kind !== "expense") return editField("Category", select);
+  lockControl(select, row);
+  if (row.kind !== "expense") return editField("Category", markSaving(row, "category", select));
   if (!expenseHasCard(row)) {
     const field = el("div", "");
-    field.append(editField("Category", select));
+    field.append(editField("Category", markSaving(row, "category", select)));
     field.append(el("p", "claim-note", claimNote(row)));
     return field;
   }
   const wrap = el("span", "edit-control");
   wrap.append(select, claimButton(row, "Claim", "claim"));
+  const saving = rowSaving(row);
+  if (saving && saving.field === "category") wrap.append(savingMark());
   return editField("Category", wrap);
 }
 
@@ -1012,6 +1060,7 @@ function backToMonthButton(row) {
     state.openMonthKey = state.monthReturnKey;
     state.editingId = "";
     state.savedNote = "";
+    state.saveError = "";
     render();
   });
   return back;
@@ -1022,7 +1071,11 @@ function claimButton(row, label, direction) {
   if (saving && saving.id === row.id && saving.field === "claim") return deleteSpinner();
   const button = el("button", "text-btn", label);
   button.type = "button";
-  button.addEventListener("click", () => saveEdit(row, "claim", direction));
+  if (saving && saving.id === row.id) button.disabled = true;
+  button.addEventListener("click", () => {
+    if (state.saving && state.saving.id === row.id) return;
+    saveEdit(row, "claim", direction);
+  });
   return button;
 }
 
@@ -1071,8 +1124,11 @@ function categoryChoices(row) {
 
 function editCard(row) {
   const cards = (state.payload.edit_choices && state.payload.edit_choices.cards) || [];
-  const current = cardKey(row.payment_owner, row.payment_method);
-  return editSelect("Card", cards.map((card) => ({
+  const saving = rowSaving(row);
+  const current = saving && saving.field === "card"
+    ? cardKey(saving.owner, saving.value)
+    : cardKey(row.payment_owner, row.payment_method);
+  const select = buildSelect("Card", cards.map((card) => ({
     value: cardKey(card.owner, card.name),
     label: card.owner + " · " + card.name
   })), current, (value) => {
@@ -1080,6 +1136,8 @@ function editCard(row) {
     if (!picked || (picked.name === row.payment_method && picked.owner === row.payment_owner)) return;
     saveEdit(row, "card", picked.name, picked.owner);
   });
+  lockControl(select, row);
+  return editField("Card", markSaving(row, "card", select));
 }
 
 function editChannel(row) {
@@ -1088,9 +1146,12 @@ function editChannel(row) {
   const channels = card ? card.channels : [];
   if (!channels.length) return null;
   if (channels.length === 1) return editField("Channel", el("span", "", channels[0]));
-  return editSelect("Channel", channels, row.payment_channel, (value) => {
+  const current = pendingField(row, "channel", row.payment_channel);
+  const select = buildSelect("Channel", channels, current, (value) => {
     if (value && value !== row.payment_channel) saveEdit(row, "channel", value);
   });
+  lockControl(select, row);
+  return editField("Channel", markSaving(row, "channel", select));
 }
 
 function titleHint(row) {
@@ -1105,7 +1166,8 @@ function editTitle(row) {
   input.type = "text";
   input.maxLength = 80;
   const currentTitle = String(row.description || "").trim();
-  input.value = currentTitle;
+  input.value = pendingField(row, "title", currentTitle);
+  lockControl(input, row);
   input.placeholder = currentTitle ? "Title" : titleHint(row);
   input.setAttribute("aria-label", "Title");
   const commit = () => {
@@ -1114,11 +1176,13 @@ function editTitle(row) {
     if (cleaned === current) return;
     if (!cleaned) {
       state.savedNote = "Type a title. An empty title was not saved.";
+      state.saveError = "";
       render();
       return;
     }
     if (cleaned.length > 80) {
       state.savedNote = "A title can be 80 characters at most. Nothing was saved.";
+      state.saveError = "";
       render();
       return;
     }
@@ -1131,20 +1195,22 @@ function editTitle(row) {
       input.blur();
     }
   });
-  return editField("Title", input);
+  return editField("Title", markSaving(row, "title", input));
 }
 
 function editAmount(row) {
   const input = document.createElement("input");
   input.type = "text";
   input.inputMode = "decimal";
-  input.value = row.amount;
+  input.value = pendingField(row, "amount", row.amount);
+  lockControl(input, row);
   input.setAttribute("aria-label", "Amount");
   const commit = () => {
     const cleaned = input.value.trim().replace(/[$,]/g, "");
     if (cleaned === String(row.amount) || Number(cleaned).toFixed(2) === Number(row.amount).toFixed(2)) return;
     if (!/^\d+(?:\.\d{1,2})?$/.test(cleaned) || Number(cleaned) <= 0) {
       state.savedNote = "Finish the amount, such as 23.20. Nothing was saved yet.";
+      state.saveError = "";
       render();
       return;
     }
@@ -1157,11 +1223,7 @@ function editAmount(row) {
       input.blur();
     }
   });
-  return editField("Amount", input);
-}
-
-function editSelect(label, choices, current, onPick) {
-  return editField(label, buildSelect(label, choices, current, onPick));
+  return editField("Amount", markSaving(row, "amount", input));
 }
 
 function choiceItem(choice) {
@@ -1224,10 +1286,50 @@ function cardKey(owner, name) {
   return (owner || "") + "\n" + (name || "");
 }
 
-async function saveEdit(row, field, value, owner) {
+function rowSaving(row) {
+  if (!state.saving || state.saving.id !== row.id) return null;
+  return state.saving;
+}
+
+function pendingField(row, field, saved) {
+  const saving = rowSaving(row);
+  if (saving && saving.field === field) return saving.value;
+  return saved;
+}
+
+function lockControl(control, row) {
+  if (rowSaving(row)) control.disabled = true;
+  return control;
+}
+
+function savingMark() {
+  const mark = el("span", "saving-mark");
+  mark.setAttribute("aria-busy", "true");
+  mark.append(sendSpinner(), document.createTextNode("Saving..."));
+  return mark;
+}
+
+function markSaving(row, field, control) {
+  const saving = rowSaving(row);
+  if (!saving || saving.field !== field) return control;
+  const wrap = el("span", "edit-control");
+  wrap.append(control, savingMark());
+  return wrap;
+}
+
+async function saveEdit(row, field, value, owner, closeOnSuccess) {
+  if (state.saving && state.saving.id === row.id) return;
   const seq = ++state.loadSeq;
-  state.saving = { id: row.id, field: field };
-  if (field === "claim") render();
+  state.saving = {
+    id: row.id,
+    field: field,
+    value: value,
+    owner: owner || "",
+    closeOnSuccess: Boolean(closeOnSuccess)
+  };
+  state.savedNote = "";
+  state.saveError = "";
+  keepScroll(() => render());
   const payload = {
     id: row.id,
     source: row.source,
@@ -1241,30 +1343,41 @@ async function saveEdit(row, field, value, owner) {
   if (owner) payload.owner = owner;
   const headers = { "Content-Type": "application/json" };
   if (telegramInitData() && !state.loggedOut) headers["X-Telegram-Init-Data"] = telegramInitData();
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 30000);
   try {
     const response = await fetch("/api/dashboard/edit", {
       method: "POST",
       credentials: "same-origin",
       headers: headers,
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: controller.signal
     });
-    const body = await response.json();
+    const body = await response.json().catch(() => ({ ok: false }));
     if (seq !== state.loadSeq) return;
+    const close = state.saving && state.saving.closeOnSuccess;
     state.saving = null;
     if (!response.ok || !body.ok) {
-      state.savedNote = body.message || ERROR_TEXT.sheet;
-      render();
+      state.savedNote = "";
+      state.saveError = body.message || ERROR_TEXT.sheet;
+      keepScroll(() => render());
       return;
     }
     state.payload = body;
-    state.savedNote = body.message || "Saved.";
-    render();
+    state.saveError = "";
+    state.savedNote = close ? "" : (body.message || "Saved.");
+    if (close) state.editingId = "";
+    keepScroll(() => render());
   } catch (error) {
     if (seq !== state.loadSeq) return;
     state.saving = null;
-    state.savedNote = ERROR_TEXT.sheet;
-    render();
+    state.savedNote = "";
+    state.saveError = error && error.name === "AbortError"
+      ? "That save took too long. Nothing was changed."
+      : ERROR_TEXT.sheet;
+    keepScroll(() => render());
   } finally {
+    window.clearTimeout(timer);
     if (seq === state.loadSeq) state.saving = null;
     wakeWatch();
   }
@@ -1625,6 +1738,7 @@ async function openMonthTransaction(entry, month) {
   state.monthReturnId = row.id;
   state.editingId = row.id;
   state.savedNote = "";
+  state.saveError = "";
   state.monthNotice = "";
   render();
   const card = document.getElementById("tx-" + row.id);

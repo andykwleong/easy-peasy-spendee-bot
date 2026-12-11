@@ -1,10 +1,3 @@
-"""Browser checks for the Fix tagging save spinner.
-
-The page is the real dashboard.js. Fetch is held in the page so the test can
-see the editor while a save is still running. Nothing here starts the bot,
-reads .env, or opens a public site.
-"""
-
 from __future__ import annotations
 
 import json
@@ -34,6 +27,7 @@ HARNESS = r"""<!DOCTYPE html>
 </head>
 <body>
   <div id="app"></div>
+  <div id="spacer" style="height:4000px"></div>
   <script>
     const realAdd = window.addEventListener.bind(window);
     window.addEventListener = function (type, fn, options) {
@@ -195,6 +189,7 @@ HARNESS = r"""<!DOCTYPE html>
         markBusy: mark ? mark.getAttribute("aria-busy") : "",
         boxBusy: box ? box.getAttribute("aria-busy") : "",
         spins: article ? [...article.querySelectorAll(".delete-spin")].map(function (el) { return el.className; }) : [],
+        spinWidth: article && article.querySelector(".delete-spin") ? window.getComputedStyle(article.querySelector(".delete-spin")).width : "",
         errorText: error ? error.textContent : "",
         errorColor: colorOf(error),
         noteText: note ? note.textContent : "",
@@ -234,6 +229,7 @@ HARNESS = r"""<!DOCTYPE html>
     function pick(selector, value) {
       const select = document.querySelector(selector);
       select.focus();
+      window.scrollTo(0, 1200);
       select.value = value;
       select.dispatchEvent(new Event("change", {bubbles: true}));
       return select;
@@ -335,7 +331,7 @@ HARNESS = r"""<!DOCTYPE html>
 
 
 class _Handler(BaseHTTPRequestHandler):
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
         if path == "/dashboard.js":
             body = DASHBOARD_JS.read_bytes()
@@ -483,7 +479,8 @@ class FixTaggingSaveUiTests(unittest.TestCase):
         self.assertEqual(snap["markBusy"], "true")
         self.assertEqual(snap["boxBusy"], "true")
         self.assertEqual(snap["spins"], ["delete-spin send-spin"])
-        self.assertGreaterEqual(snap["scrollY"], 800)
+        self.assertEqual(snap["spinWidth"], "16px")
+        self.assertGreaterEqual(snap["scrollY"], 1100, snap["scrollY"])
         self.assertTrue(snap["focusInside"], snap.get("focusInside"))
         self.assertFalse(snap["otherDisabled"])
         self.assertTrue(snap["request"]["hasSignal"])
@@ -559,6 +556,7 @@ class FixTaggingSaveUiTests(unittest.TestCase):
     def test_claim_spinner_stays_and_the_row_locks(self) -> None:
         snap = self.result["claimDuring"]
         self.assertEqual(snap["spins"], ["delete-spin"], json.dumps(snap, indent=2))
+        self.assertEqual(snap["spinWidth"], "40px")
         self.assertEqual(snap["savingText"], "")
         self.assertEqual(snap["category"], "Food")
         self.assertEqual(snap["boxBusy"], "true")

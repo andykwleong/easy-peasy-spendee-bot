@@ -604,6 +604,7 @@ button.month-tx:focus-visible {
 .card-tx-shop { min-width: 0; }
 .card-tx-row .amount { flex: none; }
 .limit-block { margin-top: 12px; }
+.uncapped-spent { margin-top: 12px; }
 .bar {
   height: 10px;
   background: var(--paper-deep);
@@ -616,7 +617,6 @@ button.month-tx:focus-visible {
 .fill-yellow { background: #c4a035; }
 .fill-orange { background: #e07a2f; }
 .fill-red { background: #c44747; }
-.fill-neutral { background: #b7aea2; }
 .group-label { margin: 8px 0; color: var(--muted); font-size: 0.82rem; font-weight: 750; letter-spacing: 0.06em; text-transform: uppercase; }
 
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }

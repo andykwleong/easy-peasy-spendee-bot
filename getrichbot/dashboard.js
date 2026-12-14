@@ -1784,13 +1784,8 @@ function renderCard(card) {
   toggle.append(header);
   toggle.append(el("div", "sub", prettyDate(card.period_start) + " to " + prettyDate(card.period_end)));
   if (!card.limits.length) {
-    const bar = el("div", "bar");
-    const fill = el("span", "fill-neutral");
-    fill.style.width = "100%";
-    bar.append(fill);
-    toggle.append(bar);
-    toggle.append(el("div", "", money(card.spent) + " this period"));
-    toggle.append(el("div", "sub", "No limit set · still shown"));
+    toggle.append(el("div", "uncapped-spent", money(card.spent) + " this period"));
+    toggle.append(el("div", "sub", "No spending limit"));
   } else {
     card.limits.forEach((limit) => {
       const block = el("div", "limit-block");

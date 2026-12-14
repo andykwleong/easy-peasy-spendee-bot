@@ -149,6 +149,82 @@ h2 { font-size: 1.7rem; letter-spacing: -0.03em; }
   padding: 8px 14px;
 }
 .tx-period .recent-search { flex: 1; min-width: 180px; }
+.category-filter { position: relative; z-index: 4; flex: 0 1 220px; min-width: 160px; }
+.category-filter-btn {
+  width: 100%;
+  min-height: 40px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background-color: white;
+  background-image:
+    linear-gradient(45deg, transparent 50%, currentColor 50%),
+    linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position: calc(100% - 18px) 55%, calc(100% - 12px) 55%;
+  background-size: 6px 6px, 6px 6px;
+  background-repeat: no-repeat;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  padding: 8px 32px 8px 14px;
+}
+.category-filter-btn.category-on {
+  background-color: var(--green);
+  color: white;
+  border-color: var(--green);
+}
+.category-menu {
+  position: absolute;
+  z-index: 6;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  max-height: min(520px, 70vh);
+  overflow: auto;
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: var(--shadow);
+  padding: 6px;
+}
+.category-option {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  border-radius: 10px;
+  min-height: 36px;
+  padding: 8px 10px;
+  font: inherit;
+  color: var(--ink);
+}
+.category-group .group-label { text-transform: none; letter-spacing: 0; margin: 8px 10px 2px; }
+.category-option.category-zero { color: var(--muted); }
+.category-option[aria-selected="true"] { background: var(--green-soft); color: var(--green); }
+.category-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  background: var(--green-soft);
+  color: var(--green);
+  border-radius: 12px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  font-weight: 650;
+}
+.category-summary-text { flex: 1; min-width: 0; }
+.category-summary .text-btn,
+.empty a.text-btn {
+  border: 0;
+  background: transparent;
+  color: var(--green);
+  font-weight: 700;
+  text-decoration: underline;
+  min-height: 0;
+  padding: 0;
+}
 .recent-head .filters { justify-content: flex-end; }
 .recent-search { display: block; margin: 0; }
 .recent-search input {
@@ -632,6 +708,7 @@ button.spend-key:focus-visible { outline: 2px solid var(--green); outline-offset
     padding: 8px 0 10px;
   }
   .tx-period { width: 100%; }
+  .tx-period .category-filter { flex: 1 0 100%; width: 100%; }
   .tx-top { align-items: flex-start; }
   .tx-line {
     grid-template-columns: minmax(0, 1fr) auto;

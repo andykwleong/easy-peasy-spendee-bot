@@ -46,6 +46,8 @@ const state = {
   evalBusy: "",
   evalOpenGroup: "",
   recentQuery: "",
+  categoryFilter: "",
+  categoryMenuOpen: false,
   pickedMonth: "",
   pickedYear: "",
   openCardKey: "",
@@ -62,6 +64,7 @@ const state = {
 };
 
 const app = document.querySelector("#app");
+let categoryMenuBound = false;
 
 window.onTelegramAuth = function (user) {
   loginWithWidget(user);
@@ -194,6 +197,8 @@ async function loginWithWidget(user) {
   state.cycle = 0;
   state.missingCategory = false;
   state.recentQuery = "";
+  state.categoryFilter = "";
+  state.categoryMenuOpen = false;
   state.pickedMonth = "";
   state.pickedYear = "";
   state.openCardKey = "";
@@ -230,6 +235,8 @@ async function logout() {
   state.loading = false;
   state.refreshNote = "";
   state.recentQuery = "";
+  state.categoryFilter = "";
+  state.categoryMenuOpen = false;
   state.pickedMonth = "";
   state.pickedYear = "";
   state.openCardKey = "";
@@ -424,6 +431,7 @@ function renderTop() {
     button.addEventListener("click", () => {
       if (id !== "cards") state.openCardKey = "";
       if (id !== "month") state.openMonthKey = "";
+      if (id !== "recent") state.categoryMenuOpen = false;
       state.monthJump += 1;
       state.monthReturnKey = "";
       state.monthReturnId = "";
@@ -622,6 +630,7 @@ function renderRecent() {
   const tools = el("div", "tx-period");
   tools.append(transactionSelect("Month", monthChoices(), period.month));
   tools.append(transactionSelect("Year", yearChoices(), period.year));
+  tools.append(categoryFilterControl());
   tools.append(recentSearchBox());
   title.append(tools);
   head.append(title, personFilterRow());
@@ -641,6 +650,10 @@ function personFilterRow() {
   missing.setAttribute("aria-pressed", String(state.missingCategory));
   missing.addEventListener("click", () => {
     state.missingCategory = !state.missingCategory;
+    if (state.missingCategory) {
+      state.categoryFilter = "";
+      state.categoryMenuOpen = false;
+    }
     loadDashboard();
   });
   filters.append(missing);
@@ -736,6 +749,165 @@ function monthName(monthNumber) {
   return names[Number(monthNumber) - 1] || String(monthNumber || "");
 }
 
+function categoryNameList(value) {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => String(item || "").trim()).filter((item) => item);
+}
+
+function categoryNameTaken(names, name) {
+  const key = String(name || "").trim().toLowerCase();
+  return names.some((item) => item.toLowerCase() === key);
+}
+
+function categoryNameOf(row) {
+  return String((row && row.category) || "").trim();
+}
+
+function categoryLists(choices) {
+  const source = choices || {};
+  const expense = categoryNameList(source.expense_categories);
+  const fixed = categoryNameList(source.fixed_categories).filter((name) => !categoryNameTaken(expense, name));
+  const income = categoryNameList(source.income_categories).filter((name) => (
+    !categoryNameTaken(expense, name) && !categoryNameTaken(fixed, name)
+  ));
+  return [
+    {name: "Expense", names: expense},
+    {name: "Fixed", names: fixed},
+    {name: "Income", names: income}
+  ];
+}
+
+function categoryCount(rows, name) {
+  let count = 0;
+  (rows || []).forEach((row) => {
+    if (!row || row.kind === "card_only") return;
+    if (categoryNameOf(row) === name) count += 1;
+  });
+  return count;
+}
+
+function categoryFilterMenu(choices, rows) {
+  const known = {};
+  const groups = [];
+  categoryLists(choices).forEach((group) => {
+    const options = group.names.map((name) => {
+      known[name] = true;
+      return {name: name, count: categoryCount(rows, name), old: false};
+    });
+    if (options.length) groups.push({name: group.name, options: options});
+  });
+  const old = [];
+  (rows || []).forEach((row) => {
+    if (!row || row.kind === "card_only") return;
+    const name = categoryNameOf(row);
+    if (!name || known[name]) return;
+    known[name] = true;
+    old.push({name: name, count: categoryCount(rows, name), old: true});
+  });
+  if (old.length) groups.push({name: "Old", options: old});
+  return groups;
+}
+
+function categoryOptionText(option) {
+  const name = option.old ? option.name + " (old)" : option.name;
+  return name + " · " + option.count;
+}
+
+function categoryFilterButtonText(groups, filter) {
+  if (!filter) return "All categories";
+  let old = false;
+  groups.forEach((group) => {
+    group.options.forEach((option) => {
+      if (option.name === filter && option.old) old = true;
+    });
+  });
+  return old ? filter + " (old)" : filter;
+}
+
+function categoryRowMatches(row, filter) {
+  if (!filter) return true;
+  if (!row || row.kind === "card_only") return false;
+  return categoryNameOf(row) === filter;
+}
+
+function categoryRowKept(row, filter, editingId) {
+  if (!filter) return true;
+  if (!row || row.kind === "card_only") return false;
+  if (categoryNameOf(row) === filter) return true;
+  return Boolean(editingId) && row.id === editingId;
+}
+
+function categoryCents(amount) {
+  const raw = String(amount == null ? "0" : amount).replace(/[$,]/g, "").trim();
+  if (!raw) return 0;
+  const negative = raw.startsWith("-");
+  const parts = raw.replace("-", "").split(".");
+  if (!/^\d+$/.test(parts[0] || "0")) return 0;
+  const whole = Number(parts[0] || "0");
+  const frac = ((parts[1] || "") + "00").slice(0, 2);
+  if (!/^\d\d$/.test(frac)) return 0;
+  const cents = whole * 100 + Number(frac);
+  return negative ? -cents : cents;
+}
+
+function centsToAmount(cents) {
+  const negative = cents < 0;
+  const abs = Math.abs(cents);
+  const whole = String(Math.floor(abs / 100));
+  const frac = String(abs % 100).padStart(2, "0");
+  return (negative ? "-" : "") + whole + "." + frac;
+}
+
+function categoryTotals(rows) {
+  let spending = 0;
+  let income = 0;
+  let spendingCount = 0;
+  let incomeCount = 0;
+  (rows || []).forEach((row) => {
+    const cents = categoryCents(row.amount);
+    if (row.kind === "income") {
+      income += cents;
+      incomeCount += 1;
+    } else {
+      spending += cents;
+      spendingCount += 1;
+    }
+  });
+  return {
+    count: spendingCount + incomeCount,
+    spending: spending,
+    income: income,
+    spendingCount: spendingCount,
+    incomeCount: incomeCount,
+    mixed: spendingCount > 0 && incomeCount > 0
+  };
+}
+
+function categorySummaryText(name, totals, monthLabel) {
+  const noun = totals.count === 1 ? "transaction" : "transactions";
+  const head = name + " · " + totals.count + " " + noun + " · " + monthLabel;
+  if (totals.mixed) {
+    return head + " · Spending " + money(centsToAmount(totals.spending)) + " · Income " + money(centsToAmount(totals.income));
+  }
+  const cents = totals.incomeCount > 0 ? totals.income : totals.spending;
+  return head + " · " + money(centsToAmount(cents));
+}
+
+function categoryEmptyCopy(name, query, monthLabel) {
+  if (query) return "No " + name + " transactions match that search.";
+  return "No " + name + " transactions in " + monthLabel + ".";
+}
+
+function categoryMonthLabel(period) {
+  const month = monthName(period && period.month);
+  const year = period && period.year ? String(period.year) : "";
+  return (month + " " + year).trim();
+}
+
+function categorySummaryRows(rows, filter, query) {
+  return (rows || []).filter((row) => categoryRowMatches(row, filter) && recentRowMatches(row, query));
+}
+
 function fillRecentList(list) {
   list.replaceChildren();
   const recent = state.payload && state.payload.recent ? state.payload.recent : [];
@@ -743,21 +915,144 @@ function fillRecentList(list) {
   const inMonth = period.id
     ? recent.filter((row) => String(row.date || "").slice(0, 7) === period.id)
     : [];
-  if (!inMonth.length) {
-    const available = transactionCatalog().some((item) => item.id === period.id);
-    const empty = state.missingCategory && available && !recentQueryText()
-      ? "No rows are missing a category."
-      : "No transactions found";
-    list.append(el("p", "empty", empty));
-    return;
-  }
+  const filter = state.categoryFilter;
   const query = recentQueryText();
-  const rows = inMonth.filter((row) => recentRowMatches(row, query));
+  if (filter) list.append(categorySummary(inMonth, filter, query, period));
+  const rows = inMonth.filter((row) => recentRowMatches(row, query) && categoryRowKept(row, filter, state.editingId));
   if (!rows.length) {
-    list.append(el("p", "empty", "No rows match that search."));
+    list.append(recentEmpty(inMonth, filter, query, period));
     return;
   }
   rows.forEach((row) => list.append(renderTransaction(row)));
+}
+
+function recentEmpty(inMonth, filter, query, period) {
+  if (filter) return categoryEmptyLine(categoryEmptyCopy(filter, query, categoryMonthLabel(period)));
+  if (!inMonth.length) {
+    const available = transactionCatalog().some((item) => item.id === period.id);
+    const empty = state.missingCategory && available && !query
+      ? "No rows are missing a category."
+      : "No transactions found";
+    return el("p", "empty", empty);
+  }
+  return el("p", "empty", "No rows match that search.");
+}
+
+function categoryEmptyLine(copy) {
+  const line = el("p", "empty");
+  line.append(document.createTextNode(copy + " "));
+  const clear = document.createElement("a");
+  clear.className = "text-btn";
+  clear.href = "#transactions";
+  clear.textContent = "Clear";
+  clear.addEventListener("click", (event) => {
+    event.preventDefault();
+    clearCategoryFilter();
+  });
+  line.append(clear);
+  return line;
+}
+
+function categorySummary(rows, filter, query, period) {
+  const totals = categoryTotals(categorySummaryRows(rows, filter, query));
+  const bar = el("div", "category-summary");
+  bar.setAttribute("role", "status");
+  bar.append(el("p", "category-summary-text", categorySummaryText(filter, totals, categoryMonthLabel(period))));
+  const clear = el("button", "text-btn", "Clear");
+  clear.type = "button";
+  clear.addEventListener("click", () => clearCategoryFilter());
+  bar.append(clear);
+  return bar;
+}
+
+function clearCategoryFilter() {
+  state.categoryFilter = "";
+  state.categoryMenuOpen = false;
+  render();
+}
+
+function pickCategoryFilter(name) {
+  const next = name || "";
+  const reload = Boolean(next) && state.missingCategory;
+  state.categoryFilter = next;
+  state.categoryMenuOpen = false;
+  if (reload) state.missingCategory = false;
+  if (reload) {
+    loadDashboard();
+    return;
+  }
+  render();
+}
+
+function categoryCountRows() {
+  const recent = state.payload && state.payload.recent ? state.payload.recent : [];
+  const period = selectedTransactionPeriod();
+  if (!period.id) return [];
+  return recent.filter((row) => String(row.date || "").slice(0, 7) === period.id);
+}
+
+function bindCategoryMenu() {
+  if (categoryMenuBound) return;
+  categoryMenuBound = true;
+  document.addEventListener("click", () => {
+    if (!state.categoryMenuOpen) return;
+    state.categoryMenuOpen = false;
+    render();
+  });
+}
+
+function categoryFilterControl() {
+  bindCategoryMenu();
+  const rows = categoryCountRows();
+  const choices = (state.payload && state.payload.edit_choices) || {};
+  const groups = categoryFilterMenu(choices, rows);
+  const wrap = el("div", "category-filter");
+  const button = el("button", state.categoryFilter ? "category-filter-btn category-on" : "category-filter-btn");
+  button.type = "button";
+  button.setAttribute("aria-label", "Transaction category");
+  button.setAttribute("aria-haspopup", "listbox");
+  button.setAttribute("aria-expanded", String(state.categoryMenuOpen));
+  button.textContent = categoryFilterButtonText(groups, state.categoryFilter);
+  button.addEventListener("click", (event) => {
+    event.stopPropagation();
+    state.categoryMenuOpen = !state.categoryMenuOpen;
+    render();
+  });
+  wrap.append(button);
+  if (state.categoryMenuOpen) wrap.append(categoryFilterPopup(groups));
+  return wrap;
+}
+
+function categoryFilterPopup(groups) {
+  const menu = el("div", "category-menu");
+  menu.setAttribute("role", "listbox");
+  menu.setAttribute("aria-label", "Transaction categories");
+  menu.append(categoryOptionButton("", "All categories", state.categoryFilter === ""));
+  groups.forEach((group) => {
+    const block = el("div", "category-group");
+    block.setAttribute("role", "group");
+    block.setAttribute("aria-label", group.name);
+    block.append(el("p", "group-label", group.name));
+    group.options.forEach((option) => {
+      const button = categoryOptionButton(option.name, categoryOptionText(option), option.name === state.categoryFilter);
+      if (option.count === 0) button.classList.add("category-zero");
+      block.append(button);
+    });
+    menu.append(block);
+  });
+  return menu;
+}
+
+function categoryOptionButton(name, label, selected) {
+  const button = el("button", "category-option", label);
+  button.type = "button";
+  button.setAttribute("role", "option");
+  button.setAttribute("aria-selected", String(selected));
+  button.addEventListener("click", (event) => {
+    event.stopPropagation();
+    pickCategoryFilter(name);
+  });
+  return button;
 }
 
 function recentQueryText() {
@@ -1790,6 +2085,8 @@ async function openMonthTransaction(entry, month) {
   }
   state.monthNotice = "";
   state.recentQuery = "";
+  state.categoryFilter = "";
+  state.categoryMenuOpen = false;
   const when = String((entry && entry.date) || (month && month.start) || "");
   const match = /^(\d{4})-(\d{2})/.exec(when);
   if (match) {

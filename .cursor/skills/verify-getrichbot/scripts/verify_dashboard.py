@@ -114,6 +114,12 @@ def main() -> None:
     shot.add_argument("--path", required=True)
     shot.set_defaults(func=cmd_browser_screenshot)
 
+    resize = sub.add_parser("browser-resize")
+    resize.add_argument("--width", type=int)
+    resize.add_argument("--height", type=int)
+    resize.add_argument("--clear", action="store_true")
+    resize.set_defaults(func=cmd_browser_resize)
+
     snap = sub.add_parser("browser-snapshot")
     snap.add_argument("--aria", action="store_true")
     snap.add_argument("--path", required=True)
@@ -472,6 +478,22 @@ def cmd_browser_expect(args: argparse.Namespace) -> None:
         print(text[:1500])
         raise SystemExit(1)
     print("ok")
+
+
+def cmd_browser_resize(args: argparse.Namespace) -> None:
+    instance = _require_instance()
+    if args.clear:
+        instance.pop("viewport", None)
+        _write_instance(instance)
+        print("viewport cleared")
+        return
+    if not args.width or not args.height:
+        raise SystemExit("browser-resize needs --width and --height, or --clear.")
+    instance["viewport"] = {"width": args.width, "height": args.height, "mobile": args.width < 720}
+    _write_instance(instance)
+    with _cdp(instance):
+        pass
+    print(f"viewport {args.width}x{args.height}")
 
 
 def cmd_browser_screenshot(args: argparse.Namespace) -> None:
@@ -1128,6 +1150,7 @@ class _Cdp:
         self.debug_port = debug_port
         self.socket: socket.socket | None = None
         self.next_id = 0
+        self.viewport: dict | None = None
 
     def __enter__(self) -> _Cdp:
         targets = json.loads(_http("GET", f"http://127.0.0.1:{self.debug_port}/json/list")[1].decode())
@@ -1155,6 +1178,17 @@ class _Cdp:
         if b" 101 " not in response.split(b"\r\n", 1)[0]:
             raise SystemExit("Chrome did not accept the debug connection.")
         self.socket = sock
+        view = self.viewport
+        if view:
+            self.call(
+                "Emulation.setDeviceMetricsOverride",
+                {
+                    "width": int(view["width"]),
+                    "height": int(view["height"]),
+                    "deviceScaleFactor": 1,
+                    "mobile": bool(view.get("mobile")),
+                },
+            )
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -1248,7 +1282,9 @@ def _cdp(instance: dict) -> _Cdp:
     port = instance.get("chrome_port")
     if not port or not instance.get("chrome_pid") or not _pid_alive(instance["chrome_pid"]):
         raise SystemExit("The verification browser is not open. Run browser-open first.")
-    return _Cdp(port)
+    client = _Cdp(port)
+    client.viewport = instance.get("viewport")
+    return client
 
 
 def _evaluate(cdp: _Cdp, expression: str):

@@ -1,13 +1,20 @@
 from __future__ import annotations
 
+import html
 import re
 import calendar
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from getrichbot.categories import ALL_CATEGORIES, CATEGORY_ALIASES, SHOPPING_CATEGORIES
 from getrichbot.models import ExpenseRecord
+
+NO_CATEGORY = "No category"
+TOP_PURCHASE_COUNT = 5
+_CENT = Decimal("0.01")
+_TENTH = Decimal("0.1")
 
 
 @dataclass(frozen=True)
@@ -30,6 +37,30 @@ class SpendingSummary:
     total_income: Decimal
     total_expenses: Decimal
     net: Decimal
+
+
+@dataclass(frozen=True)
+class CategoryGroup:
+    category: str
+    total: Decimal
+    change: str
+    rows: tuple[ExpenseRecord, ...]
+
+
+@dataclass(frozen=True)
+class MonthRecap:
+    period: SummaryPeriod
+    spent: Decimal
+    change: str
+    total_income: Decimal
+    net: Decimal
+    spending: tuple[CategoryGroup, ...]
+    income: tuple[CategoryGroup, ...]
+    top: tuple[ExpenseRecord, ...]
+
+    @property
+    def empty(self) -> bool:
+        return not any(group.rows for group in self.spending)
 
 
 @dataclass(frozen=True)
@@ -70,16 +101,19 @@ def parse_summary_period(text: str, today: date) -> SummaryPeriod | None:
         return None
 
     if "last month" in lowered:
-        first_this_month = today.replace(day=1)
-        end = first_this_month - timedelta(days=1)
-        start = end.replace(day=1)
-        return SummaryPeriod(start=start, end=end, label=start.strftime("%B %Y"))
+        return previous_month_period(today)
 
     if "this month" in lowered or lowered == "summary" or "summary" in words:
         start = today.replace(day=1)
         return SummaryPeriod(start=start, end=today, label=today.strftime("%B %Y"))
 
     return None
+
+
+def previous_month_period(today: date) -> SummaryPeriod:
+    end = today.replace(day=1) - timedelta(days=1)
+    start = end.replace(day=1)
+    return SummaryPeriod(start=start, end=end, label=start.strftime("%B %Y"))
 
 
 def parse_expense_history_period(text: str, today: date) -> SummaryPeriod | None:
@@ -436,6 +470,167 @@ def format_spending_summary(summary: SpendingSummary) -> str:
         lines.append(f"Total Expenses: ${summary.total_expenses:.2f}")
     lines.append(f"Net P&L: ${summary.net:.2f}")
     return "\n\n".join(lines)
+
+
+def spending_category(record: ExpenseRecord) -> str:
+    return record.category if record.category.strip() else NO_CATEGORY
+
+
+def build_month_recap(records: list[ExpenseRecord], period: SummaryPeriod, previous_period: SummaryPeriod) -> MonthRecap:
+    rows = _rows_in(records, period, _is_spending_row)
+    previous_rows = _rows_in(records, previous_period, _is_spending_row)
+    income_rows = _rows_in(records, period, _is_income_row)
+    previous_income_rows = _rows_in(records, previous_period, _is_income_row)
+    spent = _total(rows)
+    total_income = _total(income_rows)
+    expense_order = [category for category in ALL_CATEGORIES if not _is_income_category(category)]
+    income_order = [category for category in ALL_CATEGORIES if _is_income_category(category)]
+    top = sorted(
+        rows,
+        key=lambda record: (record.amount, record.expense_date, record.timestamp, record.entry_id),
+        reverse=True,
+    )
+    return MonthRecap(
+        period=period,
+        spent=spent,
+        change=_spent_change(spent, _total(previous_rows)),
+        total_income=total_income,
+        net=total_income - spent,
+        spending=_category_groups(rows, previous_rows, [*expense_order, NO_CATEGORY]),
+        income=_category_groups(income_rows, previous_income_rows, income_order),
+        top=tuple(top[:TOP_PURCHASE_COUNT]),
+    )
+
+
+def format_month_recap(recap: MonthRecap) -> str:
+    label = html.escape(recap.period.label)
+    income_line = f"Income {_dollars(recap.total_income)} · Net {_dollars(recap.net)}"
+    if recap.empty:
+        lines = [f"No spending logged for {label}."]
+        if recap.total_income != 0:
+            lines.append(income_line)
+        return "\n".join(lines)
+
+    lines = [label, f"Spent {_dollars(recap.spent)} · {recap.change}", income_line]
+    shown = [group for group in recap.spending if _cents(group.total) != 0]
+    if shown:
+        lines.append(f"<pre>{_category_table(shown)}</pre>")
+    lines.append("Biggest purchases")
+    lines.extend(_purchase_line(record) for record in recap.top)
+    return "\n".join(lines)
+
+
+def _rows_in(
+    records: list[ExpenseRecord],
+    period: SummaryPeriod,
+    keep: Callable[[ExpenseRecord], bool],
+) -> list[ExpenseRecord]:
+    matched: list[ExpenseRecord] = []
+    for record in records:
+        if record.status.casefold() != "confirmed" or not keep(record):
+            continue
+        try:
+            record_date = date.fromisoformat(record.expense_date)
+        except ValueError:
+            continue
+        if period.start <= record_date <= period.end:
+            matched.append(record)
+    return matched
+
+
+def _is_spending_row(record: ExpenseRecord) -> bool:
+    if record.transaction_type.casefold() == "income" or _is_income_category(record.category):
+        return False
+    return record.category in ALL_CATEGORIES or not record.category.strip()
+
+
+def _is_income_row(record: ExpenseRecord) -> bool:
+    return _is_income_category(record.category) and record.category in ALL_CATEGORIES
+
+
+def _category_groups(
+    rows: list[ExpenseRecord],
+    previous_rows: list[ExpenseRecord],
+    order: list[str],
+) -> tuple[CategoryGroup, ...]:
+    by_category: dict[str, list[ExpenseRecord]] = {}
+    for record in rows:
+        by_category.setdefault(spending_category(record), []).append(record)
+    previous: dict[str, Decimal] = {}
+    for record in previous_rows:
+        category = spending_category(record)
+        previous[category] = previous.get(category, Decimal("0")) + record.amount
+    groups: list[CategoryGroup] = []
+    for category in order:
+        matched = by_category.get(category)
+        if not matched:
+            continue
+        total = _total(matched)
+        groups.append(
+            CategoryGroup(
+                category=category,
+                total=total,
+                change=_category_change(total, previous.get(category, Decimal("0"))),
+                rows=tuple(matched),
+            )
+        )
+    return tuple(groups)
+
+
+def _spent_change(this: Decimal, previous: Decimal) -> str:
+    if _cents(this) == _cents(previous):
+        return "same"
+    difference = _signed_dollars(this - previous)
+    if _cents(previous) == 0:
+        return difference
+    percent = ((this - previous) / previous * 100).quantize(_TENTH, rounding=ROUND_HALF_UP)
+    return f"{difference} ({percent:+.1f}%)"
+
+
+def _category_change(this: Decimal, previous: Decimal) -> str:
+    if _cents(this) == _cents(previous):
+        return "same"
+    if _cents(previous) == 0:
+        return "new"
+    return _signed_dollars(this - previous)
+
+
+def _category_table(groups: list[CategoryGroup]) -> str:
+    ordered = sorted(groups, key=lambda group: (-group.total, group.category.casefold(), group.category))
+    cells = [(group.category, _dollars(group.total), group.change) for group in ordered]
+    name_width = max(len(name) for name, _, _ in cells)
+    amount_width = max(len(amount) for _, amount, _ in cells)
+    change_width = max(len(change) for _, _, change in cells)
+    return "\n".join(
+        html.escape(f"{name:<{name_width}}  {amount:>{amount_width}}  {change:>{change_width}}")
+        for name, amount, change in cells
+    )
+
+
+def _purchase_line(record: ExpenseRecord) -> str:
+    shop = " ".join((record.description or "").split()) or " ".join((record.raw_input or "").split()) or "No description"
+    when = date.fromisoformat(record.expense_date).strftime("%-d %b %Y")
+    return " · ".join([html.escape(shop), _dollars(record.amount), html.escape(spending_category(record)), when])
+
+
+def _total(records: list[ExpenseRecord]) -> Decimal:
+    return sum((record.amount for record in records), Decimal("0"))
+
+
+def _cents(value: Decimal) -> Decimal:
+    return value.quantize(_CENT, rounding=ROUND_HALF_UP)
+
+
+def _dollars(value: Decimal) -> str:
+    value = _cents(value)
+    sign = "-" if value < 0 else ""
+    return f"{sign}${abs(value):,.2f}"
+
+
+def _signed_dollars(value: Decimal) -> str:
+    value = _cents(value)
+    sign = "-" if value < 0 else "+"
+    return f"{sign}${abs(value):,.2f}"
 
 
 def _month_totals(

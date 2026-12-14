@@ -68,11 +68,13 @@ from getrichbot.startup import load_category_config_from_sheets
 from getrichbot.startup import start_page_and_mail
 from getrichbot.summary import (
     build_category_breakdown,
+    build_month_recap,
     build_personal_expense_history,
     build_spending_summary,
     category_breakdown_clarification,
     expense_history_clarification,
     format_category_breakdown,
+    format_month_recap,
     format_personal_expense_history,
     format_spending_summary,
     looks_like_category_breakdown_request,
@@ -80,6 +82,7 @@ from getrichbot.summary import (
     parse_category_breakdown_request,
     parse_expense_history_period,
     parse_summary_period,
+    previous_month_period,
 )
 from getrichbot.summary import build_monthly_summary_table
 
@@ -284,6 +287,7 @@ class FinanceBot:
         self.ai = None
         self.household_bot = None
         self._household_loop = None
+        self.dashboard_open_markup = None
         # In-flight group-post retries. There is no timer. Each task ends after one retry.
         self._group_post_tasks: set[asyncio.Task] = set()
 
@@ -1588,14 +1592,26 @@ class FinanceBot:
         if self.settings.label_for_user(update.effective_user.id) is None:
             await update.message.reply_text("I do not recognize this Telegram user ID yet.")
             return
-        period = parse_summary_period(text, datetime.now(SINGAPORE_TZ).date())
+        today = datetime.now(SINGAPORE_TZ).date()
+        period = parse_summary_period(text, today)
         if period is None:
             await update.message.reply_text("Try: summary, summary this month, or summary last month.")
             return
         self._refresh_monthly_summary(period.start.strftime("%Y-%m"))
         records = self.sheets.get_expense_records(self.settings.raw_expenses_sheet)
+        if period.end < today.replace(day=1):
+            recap = build_month_recap(records, period, previous_month_period(period.start))
+            await update.message.reply_text(format_month_recap(recap), parse_mode="HTML", **self._dashboard_link())
+            return
         summary = build_spending_summary(records, period)
         await update.message.reply_text(format_spending_summary(summary))
+
+    def _dashboard_link(self) -> dict:
+        opener = self.dashboard_open_markup
+        if opener is None:
+            return {}
+        markup = opener(self.settings.dashboard_public_url)
+        return {} if markup is None else {"reply_markup": markup}
 
     async def _reply_with_card_summary(self, update: Update, request: CardSummaryRequest | None = None) -> None:
         if update.message is None or update.effective_user is None:
@@ -2437,13 +2453,11 @@ class FinanceBot:
     async def _run_monthly_checks(self, bot, now: datetime) -> None:
         if self.settings.telegram_chat_id is None:
             return
-        if now.hour != 9:
-            return
 
         today = now.date()
-        if today == _last_day_of_month(today):
+        if now.hour == 9 and today == _last_day_of_month(today):
             await self._send_fixed_expense_reminder(bot, today)
-        if today.day == 1:
+        if today.day == 1 and now.hour >= 9:
             await self._send_previous_month_summary(bot, today)
 
     async def _send_fixed_expense_reminder(self, bot, today) -> None:
@@ -2474,19 +2488,21 @@ class FinanceBot:
         self.sheets.set_state_value(self.settings.bot_state_sheet, state_key, "yes")
 
     async def _send_previous_month_summary(self, bot, today) -> None:
-        previous_month_end = today.replace(day=1) - timedelta(days=1)
-        target_month = previous_month_end.strftime("%Y-%m")
+        period = previous_month_period(today)
+        target_month = period.start.strftime("%Y-%m")
         state_key = f"final_summary_sent:{target_month}"
         if self.sheets.get_state_value(self.settings.bot_state_sheet, state_key) == "yes":
             return
 
         self._refresh_monthly_summary(target_month)
-        period = parse_summary_period("summary last month", today)
-        if period is None:
-            return
         records = self.sheets.get_expense_records(self.settings.raw_expenses_sheet)
-        summary = build_spending_summary(records, period)
-        await bot.send_message(chat_id=self.settings.telegram_chat_id, text=format_spending_summary(summary))
+        recap = build_month_recap(records, period, previous_month_period(period.start))
+        await bot.send_message(
+            chat_id=self.settings.telegram_chat_id,
+            text=format_month_recap(recap),
+            parse_mode="HTML",
+            **self._dashboard_link(),
+        )
         self.sheets.set_state_value(self.settings.bot_state_sheet, state_key, "yes")
 
     def attach_household_sender(self, bot, loop) -> None:
@@ -4167,7 +4183,9 @@ def main() -> None:
     from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
     # Kept with the delayed Telegram import so loading the bot module does not
     # pull in Telegram before this startup message. The page is already listening.
-    from getrichbot.dashboard_bot import configure_dashboard_menu, dashboard_command
+    from getrichbot.dashboard_bot import configure_dashboard_menu, dashboard_command, dashboard_open_markup
+
+    finance_bot.dashboard_open_markup = dashboard_open_markup
     print("Telegram library loaded.", flush=True)
 
     async def post_init(application: Application) -> None:

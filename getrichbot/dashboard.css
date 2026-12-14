@@ -628,6 +628,54 @@ th { color: var(--muted); font-size: 0.82rem; font-weight: 700; }
 .scroll { overflow-x: auto; }
 .panel { margin-bottom: 14px; box-shadow: var(--shadow); }
 .panel h3 { margin-bottom: 8px; }
+.spend-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.spend-head h3 { margin-bottom: 0; }
+.spend-panel .empty { padding: 12px 0 4px; }
+.spend-body { display: flex; gap: 20px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+.spend-donut {
+  width: 200px;
+  height: 200px;
+  flex: none;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+}
+.spend-hole {
+  width: 64%;
+  height: 64%;
+  border-radius: 50%;
+  background: var(--card);
+  display: grid;
+  place-content: center;
+  gap: 2px;
+  padding: 8px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.spend-hole strong { font-size: 1.15rem; }
+.spend-hole span { color: var(--muted); font-size: 0.78rem; }
+.spend-legend { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; flex: 1; min-width: min(100%, 240px); }
+button.spend-key {
+  width: 100%;
+  min-height: 40px;
+  margin: 0;
+  padding: 8px 6px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  gap: 10px;
+  align-items: center;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+button.spend-key:hover { background: #f7f3ea; }
+button.spend-key:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+.spend-key .swatch { margin-right: 0; }
+.spend-name { overflow-wrap: anywhere; }
+.spend-amount { font-weight: 750; }
+.spend-percent { color: var(--muted); min-width: 5ch; text-align: right; }
 .later-box {
   border: 1.5px dashed #c3b8a4;
   background: #f7f3ea;
@@ -649,6 +697,8 @@ th { color: var(--muted); font-size: 0.82rem; font-weight: 700; }
   h1 { font-size: 1.7rem; }
   h2 { font-size: 1.4rem; }
   .legend, .card-grid { grid-template-columns: 1fr; }
+  .spend-body { flex-direction: column; align-items: stretch; }
+  .spend-donut { margin: 0 auto; }
   .top { position: static; }
   .nav-row {
     position: sticky;

@@ -23,6 +23,14 @@ def dashboard_prompt(public_url: str | None) -> tuple[str, str | None]:
     return (_DASHBOARD_REPLY_TEXT, url)
 
 
+def dashboard_open_markup(public_url: str | None) -> InlineKeyboardMarkup | None:
+    """A plain link button. Telegram rejects a web_app button in a group chat."""
+    url = (public_url or "").strip()
+    if not url.lower().startswith("https://"):
+        return None
+    return InlineKeyboardMarkup([[InlineKeyboardButton("Open dashboard", url=url)]])
+
+
 def _is_private_chat(update: Update) -> bool:
     chat = update.effective_chat
     return chat is not None and getattr(chat, "type", None) == "private"

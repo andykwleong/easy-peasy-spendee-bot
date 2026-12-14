@@ -2207,6 +2207,35 @@ class DashboardCycleHttpTests(unittest.TestCase):
         self.assertIn("amount-btn", script)
 
 
+class SpendChartScriptTests(unittest.TestCase):
+    def test_month_chart_sits_above_the_table_opens_on_last_month_and_only_draws(self):
+        app, sheets = app_for()
+        status, _, payload = app.handle("GET", "/dashboard.js", {}, b"", secure=False)
+        script = payload.decode()
+
+        self.assertEqual(status, 200)
+        self.assertEqual(sheets.calls, [])
+        self.assertIn("Spending by category", script)
+        initial = script.split("const state = {", 1)[1].split("};", 1)[0]
+        self.assertIn('spendChart: "last"', initial)
+        bodies = {
+            name: script.split(f"function {name}(", 1)[1].split("\nfunction ", 1)[0].split("\nasync function ", 1)[0]
+            for name in ("loadDashboard", "logout", "renderMonth", "renderSpendChart", "spendLegend", "spendChartChip")
+        }
+        self.assertIn('state.spendChart = "last"', bodies["logout"])
+        self.assertNotIn("spendChart", bodies["loadDashboard"])
+        month = bodies["renderMonth"]
+        self.assertLess(month.index("renderSpendChart(months)"), month.index("From the raw rows"))
+        chart = script.split("function renderSpendChart(", 1)[1].split("function monthRows(", 1)[0]
+        self.assertNotIn("fetch(", chart)
+        self.assertNotIn("loadDashboard", chart)
+        self.assertIn("conic-gradient", chart)
+        self.assertIn('"Last month"', bodies["renderSpendChart"])
+        self.assertIn('"This month"', bodies["renderSpendChart"])
+        self.assertIn('slice.category + " on the spending chart"', bodies["spendLegend"])
+        self.assertIn('toggleMonth(slice.category, "expenses", month)', bodies["spendLegend"])
+
+
 class FixedCategoryOnExpenseTests(unittest.TestCase):
     def test_expense_row_can_use_a_fixed_category_without_becoming_fixed(self):
         from dataclasses import replace

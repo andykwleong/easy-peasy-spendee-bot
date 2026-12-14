@@ -52,6 +52,7 @@ const state = {
   pickedYear: "",
   openCardKey: "",
   openMonthKey: "",
+  spendChart: "last",
   monthReturnKey: "",
   monthReturnId: "",
   monthNotice: "",
@@ -240,6 +241,7 @@ async function logout() {
   state.pickedYear = "";
   state.openCardKey = "";
   state.openMonthKey = "";
+  state.spendChart = "last";
   state.monthReturnKey = "";
   state.monthReturnId = "";
   state.monthNotice = "";
@@ -1859,6 +1861,7 @@ function renderMonth() {
   section.append(head);
   if (state.monthNotice) section.append(el("p", "banner", state.monthNotice));
   const months = state.payload.months;
+  section.append(renderSpendChart(months));
   const panel = el("div", "panel scroll");
   panel.append(el("h3", "", "From the raw rows"));
   const table = el("table");
@@ -1874,6 +1877,91 @@ function renderMonth() {
   panel.append(table);
   section.append(panel);
   return section;
+}
+
+const SPEND_COLOURS = ["#1b6b45", "#e07a2f", "#1c2430", "#c4a035", "#c44747", "#5e6872", "#8a6a12", "#a33b3b"];
+
+function renderSpendChart(months) {
+  const month = state.spendChart === "this" ? months[1] : months[0];
+  const panel = el("div", "panel spend-panel");
+  const head = el("div", "spend-head");
+  head.append(el("h3", "", "Spending by category"));
+  const chips = el("div", "filters");
+  chips.append(spendChartChip("last", "Last month"), spendChartChip("this", "This month"));
+  head.append(chips);
+  panel.append(head);
+  if (!month || !month.chart) return panel;
+  const chart = month.chart;
+  panel.append(el("p", "sub", month.label));
+  if (chart.empty) {
+    panel.append(el("p", "empty", "No spending logged"));
+  } else {
+    const body = el("div", "spend-body");
+    body.append(spendDonut(chart), spendLegend(chart, month));
+    panel.append(body);
+  }
+  if (Number(chart.left_out) < 0) panel.append(el("p", "sub", "Left out of the chart: " + money(chart.left_out)));
+  return panel;
+}
+
+function spendChartChip(id, label) {
+  const chip = el("button", "chip", label);
+  chip.type = "button";
+  chip.setAttribute("aria-pressed", String(state.spendChart === id));
+  chip.addEventListener("click", () => {
+    if (state.spendChart === id) return;
+    state.spendChart = id;
+    render();
+  });
+  return chip;
+}
+
+function spendColour(index) {
+  return SPEND_COLOURS[index % SPEND_COLOURS.length];
+}
+
+function spendDonut(chart) {
+  const ring = el("div", "spend-donut");
+  ring.setAttribute("role", "img");
+  ring.setAttribute("aria-label", "Spent " + money(chart.spent) + ", " + chart.change_label);
+  ring.style.background = spendGradient(chart.slices);
+  const hole = el("div", "spend-hole");
+  hole.append(el("strong", "", money(chart.spent)), el("span", "", chart.change_label));
+  ring.append(hole);
+  return ring;
+}
+
+function spendGradient(slices) {
+  const whole = slices.reduce((sum, slice) => sum + Number(slice.amount), 0);
+  let at = 0;
+  const stops = slices.map((slice, index) => {
+    const from = at;
+    at = index === slices.length - 1 ? 100 : at + (Number(slice.amount) / whole) * 100;
+    return spendColour(index) + " " + from + "% " + at + "%";
+  });
+  return "conic-gradient(" + stops.join(", ") + ")";
+}
+
+function spendLegend(chart, month) {
+  const list = el("ul", "spend-legend");
+  chart.slices.forEach((slice, index) => {
+    const item = el("li");
+    const button = el("button", "spend-key");
+    button.type = "button";
+    button.setAttribute("aria-label", slice.category + " on the spending chart");
+    const swatch = el("span", "swatch");
+    swatch.style.background = spendColour(index);
+    button.append(
+      swatch,
+      el("span", "spend-name", slice.category),
+      el("span", "spend-amount", money(slice.amount)),
+      el("span", "spend-percent", slice.percent + "%")
+    );
+    button.addEventListener("click", () => toggleMonth(slice.category, "expenses", month));
+    item.append(button);
+    list.append(item);
+  });
+  return list;
 }
 
 function monthRows(months) {

@@ -1,16 +1,22 @@
 from __future__ import annotations
 
-from datetime import date, timedelta
-from decimal import Decimal
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
 
 from getrichbot.cards import CardLimit, PaymentConfig, build_card_summary
-from getrichbot.categories import ALL_CATEGORIES
 from getrichbot.eval_log import eval_view
 from getrichbot.group_post import message_status_for
 from getrichbot.group_post import messages_sent_count
 from getrichbot.models import CardUsageRecord, ExpenseRecord, is_paynow_method
 from getrichbot.row_edits import edit_choices
-from getrichbot.summary import SummaryPeriod, _is_income_category, build_spending_summary
+from getrichbot.summary import (
+    CategoryGroup,
+    MonthRecap,
+    SummaryPeriod,
+    _is_income_category,
+    build_month_recap,
+    previous_month_period,
+)
 
 ANDY_FILTER = "Andy"
 FX_FILTER = "FX"
@@ -135,9 +141,10 @@ def build_dashboard_payload(
         card_owner = cards_scope
     marks = message_marks or {}
 
+    last_month = previous_month_period(today)
     months = [
-        _month_snapshot(records, _previous_month_period(today)),
-        _month_snapshot(records, _current_month_period(today)),
+        _month_snapshot(build_month_recap(records, last_month, previous_month_period(last_month.start))),
+        _month_snapshot(build_month_recap(records, _current_month_period(today), last_month)),
     ]
     shown_months, current_month = _transaction_catalog(records, card_usage, today)
     recent = [item for item in _recent_items(records, card_usage, scope, marks) if _month_key(item["date"])]
@@ -246,61 +253,53 @@ def _current_month_period(today: date) -> SummaryPeriod:
     return SummaryPeriod(start=start, end=today, label=start.strftime("%B %Y"))
 
 
-def _previous_month_period(today: date) -> SummaryPeriod:
-    end = today.replace(day=1) - timedelta(days=1)
-    start = end.replace(day=1)
-    return SummaryPeriod(start=start, end=end, label=start.strftime("%B %Y"))
-
-
-def _month_snapshot(records: list[ExpenseRecord], period: SummaryPeriod) -> dict:
-    summary = build_spending_summary(records, period)
-    totals = {item.category: item.total for item in summary.categories if item.category in ALL_CATEGORIES}
-    income = [
-        _category_amount(records, period, category, totals[category])
-        for category in ALL_CATEGORIES
-        if _is_income_category(category) and totals.get(category, Decimal("0")) != 0
-    ]
-    expenses = [
-        _category_amount(records, period, category, totals[category])
-        for category in ALL_CATEGORIES
-        if not _is_income_category(category) and totals.get(category, Decimal("0")) != 0
-    ]
-    total_income = sum((totals[item["category"]] for item in income), Decimal("0"))
-    total_expenses = sum((totals[item["category"]] for item in expenses), Decimal("0"))
+def _month_snapshot(recap: MonthRecap) -> dict:
+    period = recap.period
     return {
         "label": period.label,
         "start": period.start.isoformat(),
         "end": period.end.isoformat(),
-        "income": income,
-        "expenses": expenses,
-        "total_income": _money(total_income),
-        "total_expenses": _money(total_expenses),
-        "net": _money(total_income - total_expenses),
+        "income": [_category_amount(group) for group in recap.income if group.total != 0],
+        "expenses": [_category_amount(group) for group in recap.spending if group.rows],
+        "total_income": _money(recap.total_income),
+        "total_expenses": _money(recap.spent),
+        "net": _money(recap.net),
+        "chart": _spending_chart(recap),
     }
 
 
-def _category_amount(
-    records: list[ExpenseRecord],
-    period: SummaryPeriod,
-    category: str,
-    total: Decimal,
-) -> dict:
-    """The same confirmed Raw Expenses rows that make up this cell, newest first."""
-    matched: list[ExpenseRecord] = []
-    for record in records:
-        if record.status.lower() != "confirmed" or record.category != category:
-            continue
-        try:
-            expense_date = date.fromisoformat(record.expense_date)
-        except ValueError:
-            continue
-        if expense_date < period.start or expense_date > period.end:
-            continue
-        matched.append(record)
-    matched.sort(key=lambda record: (record.expense_date, record.timestamp, record.entry_id), reverse=True)
+def _spending_chart(recap: MonthRecap) -> dict:
+    slices: list[tuple[str, Decimal]] = []
+    left_out = Decimal("0")
+    for group in recap.spending:
+        positive = sum((record.amount for record in group.rows if record.amount > 0), Decimal("0"))
+        left_out += sum((record.amount for record in group.rows if record.amount < 0), Decimal("0"))
+        if positive > 0:
+            slices.append((group.category, positive))
+    slices.sort(key=lambda item: (-item[1], item[0].casefold(), item[0]))
+    whole = sum((amount for _, amount in slices), Decimal("0"))
     return {
-        "category": category,
-        "amount": _money(total),
+        "spent": _money(recap.spent),
+        "change_label": recap.change,
+        "empty": not slices,
+        "left_out": _money(left_out),
+        "slices": [
+            {
+                "category": category,
+                "amount": _money(amount),
+                "percent": f"{(amount / whole * 100).quantize(Decimal('0.1'), rounding=ROUND_HALF_UP):.1f}",
+            }
+            for category, amount in slices
+        ],
+    }
+
+
+def _category_amount(group: CategoryGroup) -> dict:
+    """The same confirmed Raw Expenses rows that make up this cell, newest first."""
+    matched = sorted(group.rows, key=lambda record: (record.expense_date, record.timestamp, record.entry_id), reverse=True)
+    return {
+        "category": group.category,
+        "amount": _money(group.total),
         "transactions": [
             {
                 "id": record.entry_id,

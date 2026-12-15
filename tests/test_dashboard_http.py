@@ -2208,7 +2208,7 @@ class DashboardCycleHttpTests(unittest.TestCase):
 
 
 class SpendChartScriptTests(unittest.TestCase):
-    def test_month_chart_sits_above_the_table_opens_on_last_month_and_only_draws(self):
+    def test_month_chart_sits_above_the_table_opens_on_this_month_and_only_draws(self):
         app, sheets = app_for()
         status, _, payload = app.handle("GET", "/dashboard.js", {}, b"", secure=False)
         script = payload.decode()
@@ -2217,12 +2217,12 @@ class SpendChartScriptTests(unittest.TestCase):
         self.assertEqual(sheets.calls, [])
         self.assertIn("Spending by category", script)
         initial = script.split("const state = {", 1)[1].split("};", 1)[0]
-        self.assertIn('spendChart: "last"', initial)
+        self.assertIn('spendChart: "this"', initial)
         bodies = {
             name: script.split(f"function {name}(", 1)[1].split("\nfunction ", 1)[0].split("\nasync function ", 1)[0]
             for name in ("loadDashboard", "logout", "renderMonth", "renderSpendChart", "spendLegend", "spendChartChip")
         }
-        self.assertIn('state.spendChart = "last"', bodies["logout"])
+        self.assertIn('state.spendChart = "this"', bodies["logout"])
         self.assertNotIn("spendChart", bodies["loadDashboard"])
         month = bodies["renderMonth"]
         self.assertLess(month.index("renderSpendChart(months)"), month.index("From the raw rows"))

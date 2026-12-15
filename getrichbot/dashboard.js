@@ -52,7 +52,7 @@ const state = {
   pickedYear: "",
   openCardKey: "",
   openMonthKey: "",
-  spendChart: "last",
+  spendChart: "this",
   monthReturnKey: "",
   monthReturnId: "",
   monthNotice: "",
@@ -241,7 +241,7 @@ async function logout() {
   state.pickedYear = "";
   state.openCardKey = "";
   state.openMonthKey = "";
-  state.spendChart = "last";
+  state.spendChart = "this";
   state.monthReturnKey = "";
   state.monthReturnId = "";
   state.monthNotice = "";

@@ -392,8 +392,14 @@ class TestCardUseWarning(unittest.TestCase):
             "Sample Visa is at 90% of its $100.00 limit. $90.00 is used in this cycle.",
         )
         self.assertEqual(
-            card_limit_opened_key(warning.owner, warning.payment_method, warning.period_start),
-            "card_limit_90_opened:2026-07-01:Me:Sample Visa",
+            card_limit_opened_key(
+                warning.owner,
+                warning.payment_method,
+                warning.period_start,
+                warning.limit_category,
+                warning.limit_channel,
+            ),
+            "card_limit_90_opened:2026-07-01:Me:Sample Visa:All:All",
         )
         self.assertIn("(🟠 90%)", format_card_summary(items))
 
@@ -491,8 +497,14 @@ class TestCardUseWarning(unittest.TestCase):
         )
         warning = card_use_warning(items, "Sample Visa", opened=False)
         self.assertEqual(
-            card_limit_opened_key(warning.owner, warning.payment_method, warning.period_start),
-            "card_limit_90_opened:2026-06-17:Me:Sample Visa",
+            card_limit_opened_key(
+                warning.owner,
+                warning.payment_method,
+                warning.period_start,
+                warning.limit_category,
+                warning.limit_channel,
+            ),
+            "card_limit_90_opened:2026-06-17:Me:Sample Visa:All:All",
         )
 
     def test_card_usage_can_reach_ninety_percent(self):
@@ -633,6 +645,16 @@ class TestCardUseWarning(unittest.TestCase):
         warning = card_use_warning(items, "Sample Visa", opened=False, category="Groceries", channel="online")
         self.assertEqual(warning.spent, Decimal("93"))
         self.assertIn("Groceries", format_card_limit_warning(warning))
+        self.assertEqual(
+            card_limit_opened_key(
+                warning.owner,
+                warning.payment_method,
+                warning.period_start,
+                warning.limit_category,
+                warning.limit_channel,
+            ),
+            "card_limit_90_opened:2026-07-01:Me:Sample Visa:Groceries:Online",
+        )
 
     def test_card_only_spend_does_not_use_a_category_limit(self):
         groceries_only = _visa_summary(
@@ -684,6 +706,16 @@ class TestCardUseWarning(unittest.TestCase):
         self.assertEqual(
             format_card_limit_warning(warning),
             "Sample Visa is at 90% of its $100.00 Food limit. $90.00 is used in this cycle.",
+        )
+        self.assertEqual(
+            card_limit_opened_key(
+                warning.owner,
+                warning.payment_method,
+                warning.period_start,
+                warning.limit_category,
+                warning.limit_channel,
+            ),
+            "card_limit_90_opened:2026-07-01:Me:Sample Visa:Food:All",
         )
         self.assertIsNone(
             card_use_warning(

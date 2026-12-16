@@ -195,7 +195,7 @@ class TestCardUseWarningSend(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(sheets.state["card_limit_note:use001"], "yes")
-        self.assertEqual(sheets.state["card_limit_90_opened:2026-07-01:Me:Sample Visa"], "yes")
+        self.assertEqual(sheets.state["card_limit_90_opened:2026-07-01:Me:Sample Visa:All:All"], "yes")
 
     async def test_later_uses_repeat_until_the_limit_and_then_keep_warning(self):
         finance, sheets, telegram = self._ready(capped_config(["Sample Visa", "Me", "All", "100", "TRUE"]))
@@ -223,7 +223,7 @@ class TestCardUseWarningSend(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(telegram.messages), 1)
         self.assertIn("has reached its limit", telegram.messages[0]["text"])
         self.assertNotIn("90%", telegram.messages[0]["text"])
-        self.assertNotIn("card_limit_90_opened:2026-07-01:Me:Sample Visa", sheets.state)
+        self.assertNotIn("card_limit_90_opened:2026-07-01:Me:Sample Visa:All:All", sheets.state)
 
     async def test_under_ninety_uncapped_blank_and_cash_stay_quiet(self):
         under, under_sheets, under_bot = self._ready(capped_config(["Sample Visa", "Me", "All", "100", "TRUE"]))

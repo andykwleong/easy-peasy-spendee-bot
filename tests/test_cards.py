@@ -465,9 +465,12 @@ class TestCardUseWarning(unittest.TestCase):
             "Me",
             date(2026, 7, 10),
         )
-        warning = card_use_warning(items, "Sample Visa", opened=False)
+        warning = card_use_warning(items, "Sample Visa", opened=False, category="food")
         self.assertEqual(warning.spent, Decimal("95"))
-        self.assertNotIn("Groceries", format_card_limit_warning(warning))
+        self.assertEqual(
+            format_card_limit_warning(warning),
+            "Sample Visa is at 95% of its $100.00 Food limit. $95.00 is used in this cycle.",
+        )
 
     def test_billing_cycle_key_uses_the_cycle_start(self):
         config = parse_payment_config(
@@ -513,6 +516,203 @@ class TestCardUseWarning(unittest.TestCase):
         warning = card_use_warning(items, "Sample Visa", opened=False)
         self.assertEqual(warning.kind, CardWarningKind.FIRST)
         self.assertEqual(warning.spent, Decimal("90"))
+
+    def test_a_food_purchase_does_not_quote_the_groceries_limit(self):
+        items = _visa_summary(
+            [
+                ["Sample Visa", "Me", "Food", "100", "TRUE"],
+                ["Sample Visa", "Me", "Groceries", "100", "TRUE"],
+            ],
+            [
+                record("food11", "43", "Food", "Sample Visa"),
+                record("groc11", "93", "Groceries", "Sample Visa"),
+            ],
+        )
+        self.assertIsNone(card_use_warning(items, "Sample Visa", opened=False, category="Food"))
+
+    def test_a_food_purchase_does_not_say_another_limit_was_reached(self):
+        items = _visa_summary(
+            [
+                ["Sample Visa", "Me", "Food", "100", "TRUE"],
+                ["Sample Visa", "Me", "Groceries", "100", "TRUE"],
+            ],
+            [
+                record("food11", "10", "Food", "Sample Visa"),
+                record("groc11", "100", "Groceries", "Sample Visa"),
+            ],
+        )
+        self.assertIsNone(card_use_warning(items, "Sample Visa", opened=False, category="Food"))
+
+    def test_a_groceries_purchase_still_warns_and_names_that_limit(self):
+        items = _visa_summary(
+            [
+                ["Sample Visa", "Me", "Food", "100", "TRUE"],
+                ["Sample Visa", "Me", "Groceries", "100", "TRUE"],
+            ],
+            [
+                record("food11", "43", "Food", "Sample Visa"),
+                record("groc11", "93", "Groceries", "Sample Visa"),
+            ],
+        )
+        warning = card_use_warning(items, "Sample Visa", opened=False, category="Groceries")
+        self.assertEqual(warning.kind, CardWarningKind.FIRST)
+        self.assertEqual(warning.spent, Decimal("93"))
+        self.assertEqual(warning.limit_amount, Decimal("100"))
+        self.assertEqual(
+            format_card_limit_warning(warning),
+            "Sample Visa is at 93% of its $100.00 Groceries limit. $93.00 is used in this cycle.",
+        )
+        again = card_use_warning(items, "Sample Visa", opened=True, category="Groceries")
+        self.assertEqual(again.kind, CardWarningKind.REPEAT)
+        self.assertEqual(
+            format_card_limit_warning(again),
+            "Sample Visa is at 93% of its Groceries limit. $93.00 of $100.00 is used in this cycle.",
+        )
+        reached = _visa_summary(
+            [
+                ["Sample Visa", "Me", "Food", "100", "TRUE"],
+                ["Sample Visa", "Me", "Groceries", "100", "TRUE"],
+            ],
+            [
+                record("food11", "10", "Food", "Sample Visa"),
+                record("groc11", "100", "Groceries", "Sample Visa"),
+            ],
+        )
+        hit = card_use_warning(reached, "Sample Visa", opened=False, category="Groceries")
+        self.assertEqual(hit.kind, CardWarningKind.REACHED)
+        self.assertEqual(
+            format_card_limit_warning(hit),
+            "Sample Visa has reached its Groceries limit. Use another card for your next purchase.",
+        )
+
+    def test_a_category_without_its_own_limit_still_uses_all(self):
+        items = _visa_summary(
+            [
+                ["Sample Visa", "Me", "Groceries", "100", "TRUE"],
+                ["Sample Visa", "Me", "All", "200", "TRUE"],
+            ],
+            [
+                record("groc11", "96", "Groceries", "Sample Visa"),
+                record("trav11", "84", "Travel", "Sample Visa"),
+            ],
+        )
+        warning = card_use_warning(items, "Sample Visa", opened=False, category="Travel")
+        self.assertEqual(warning.kind, CardWarningKind.FIRST)
+        self.assertEqual(warning.spent, Decimal("180"))
+        self.assertEqual(warning.limit_amount, Decimal("200"))
+        self.assertEqual(
+            format_card_limit_warning(warning),
+            "Sample Visa is at 90% of its $200.00 limit. $180.00 is used in this cycle.",
+        )
+
+    def test_the_highest_matching_limit_supplies_the_amounts(self):
+        items = _visa_summary(
+            [
+                ["Sample Visa", "Me", "Food", "100", "TRUE"],
+                ["Sample Visa", "Me", "All", "100", "TRUE"],
+            ],
+            [
+                record("food11", "91", "Food", "Sample Visa"),
+                record("misc11", "5", "Travel", "Sample Visa"),
+            ],
+        )
+        warning = card_use_warning(items, "Sample Visa", opened=False, category="Food")
+        self.assertEqual(warning.spent, Decimal("96"))
+        self.assertEqual(warning.limit_amount, Decimal("100"))
+        self.assertNotIn("Food", format_card_limit_warning(warning))
+
+    def test_a_purchase_on_another_channel_does_not_use_that_limit(self):
+        items = _visa_summary(
+            [["Sample Visa", "Me", "Groceries", "Online", "100", "TRUE"]],
+            [record("groc11", "93", "Groceries", "Sample Visa", payment_channel="Online")],
+            channels=True,
+        )
+        self.assertIsNone(
+            card_use_warning(items, "Sample Visa", opened=False, category="Groceries", channel="PayWave")
+        )
+        warning = card_use_warning(items, "Sample Visa", opened=False, category="Groceries", channel="online")
+        self.assertEqual(warning.spent, Decimal("93"))
+        self.assertIn("Groceries", format_card_limit_warning(warning))
+
+    def test_card_only_spend_does_not_use_a_category_limit(self):
+        groceries_only = _visa_summary(
+            [["Sample Visa", "Me", "Groceries", "100", "TRUE"]],
+            [record("groc11", "93", "Groceries", "Sample Visa")],
+        )
+        self.assertIsNone(
+            card_use_warning(groceries_only, "Sample Visa", opened=False, category="Groceries", card_only=True)
+        )
+        items = _visa_summary(
+            [
+                ["Sample Visa", "Me", "Groceries", "100", "TRUE"],
+                ["Sample Visa", "Me", "All", "200", "TRUE"],
+            ],
+            [
+                record("groc11", "96", "Groceries", "Sample Visa"),
+                record("trav11", "84", "Travel", "Sample Visa"),
+            ],
+        )
+        warning = card_use_warning(
+            items,
+            "Sample Visa",
+            opened=False,
+            category="Groceries",
+            card_only=True,
+        )
+        self.assertEqual(warning.spent, Decimal("180"))
+        self.assertEqual(warning.limit_amount, Decimal("200"))
+        self.assertNotIn("Groceries", format_card_limit_warning(warning))
+
+    def test_food_at_ninety_still_gets_a_first_note_after_groceries(self):
+        items = _visa_summary(
+            [
+                ["Sample Visa", "Me", "Groceries", "100", "TRUE"],
+                ["Sample Visa", "Me", "Food", "100", "TRUE"],
+            ],
+            [
+                record("groc11", "93", "Groceries", "Sample Visa"),
+                record("food11", "90", "Food", "Sample Visa"),
+            ],
+        )
+
+        def opened_for(category: str, channel: str) -> bool:
+            return category.casefold() == "groceries" and channel.casefold() == "all"
+
+        warning = card_use_warning(items, "Sample Visa", category="Food", opened_for=opened_for)
+        self.assertEqual(warning.kind, CardWarningKind.FIRST)
+        self.assertEqual(warning.spent, Decimal("90"))
+        self.assertEqual(
+            format_card_limit_warning(warning),
+            "Sample Visa is at 90% of its $100.00 Food limit. $90.00 is used in this cycle.",
+        )
+        self.assertIsNone(
+            card_use_warning(
+                items,
+                "Sample Visa",
+                category="Food",
+                opened_for=lambda category, channel: category.casefold() == "food" and channel.casefold() == "all",
+            )
+        )
+
+
+def _visa_summary(
+    limit_rows: list[list[str]],
+    records: list[ExpenseRecord],
+    usage: list[CardUsageRecord] | None = None,
+    *,
+    channels: bool = False,
+):
+    header = ["Payment Method", "Owner", "Category", "Limit Amount", "Active"]
+    if channels:
+        header = ["Payment Method", "Owner", "Category", "Payment Channel", "Limit Amount", "Active"]
+    config = parse_payment_config(
+        [
+            ["Payment Method", "Owner", "Type", "Cycle Type", "Cycle Start Day", "Active"],
+            ["Sample Visa", "Me", "Credit Card", "Calendar", "1", "TRUE"],
+        ],
+        [header, *limit_rows],
+    )
+    return build_card_summary(config, records, "Me", date(2026, 7, 10), usage)
 
 
 def _summary(limit: str, records: list[ExpenseRecord], today: date = date(2026, 7, 10)) -> list:

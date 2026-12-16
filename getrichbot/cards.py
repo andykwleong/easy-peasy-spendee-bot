@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import calendar
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation, Overflow
@@ -249,7 +250,12 @@ class CardLimitWarning:
 def card_use_warning(
     items: list[CardSummaryItem],
     payment_method: str,
-    opened: bool,
+    opened: bool = False,
+    *,
+    category: str = "",
+    channel: str = "",
+    card_only: bool = False,
+    opened_for: Callable[[str, str], bool] | None = None,
 ) -> CardLimitWarning | None:
     item = next(
         (candidate for candidate in items if candidate.payment_method.name.casefold() == payment_method.casefold()),

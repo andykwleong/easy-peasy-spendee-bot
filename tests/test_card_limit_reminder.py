@@ -108,7 +108,14 @@ def at_singapore(day: date, hour: int) -> datetime:
     return datetime(day.year, day.month, day.day, hour, 5, tzinfo=SINGAPORE_TZ)
 
 
-def expense_row(entry_id: str, amount: str, method: str = "Sample Visa", owner: str = "Me", category: str = "Food") -> ExpenseRow:
+def expense_row(
+    entry_id: str,
+    amount: str,
+    method: str = "Sample Visa",
+    owner: str = "Me",
+    category: str = "Food",
+    payment_channel: str = "",
+) -> ExpenseRow:
     return ExpenseRow(
         entry_id=entry_id,
         timestamp=datetime(2026, 7, 10, 12, 0, tzinfo=SINGAPORE_TZ),
@@ -123,6 +130,7 @@ def expense_row(entry_id: str, amount: str, method: str = "Sample Visa", owner: 
         telegram_message_id=1,
         payment_method=method,
         payment_owner=owner,
+        payment_channel=payment_channel,
     )
 
 
@@ -320,3 +328,93 @@ class TestCardUseWarningSend(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(telegram.messages), 1)
         self.assertIn("No active fixed expenses", telegram.messages[0]["text"])
         self.assertNotIn("tg://user", telegram.messages[0]["text"])
+
+    async def test_a_food_purchase_does_not_quote_the_groceries_limit(self):
+        finance, sheets, telegram = self._ready(
+            capped_config(
+                ["Sample Visa", "Me", "Groceries", "100", "TRUE"],
+                ["Sample Visa", "Me", "Food", "100", "TRUE"],
+            )
+        )
+        sheets.records.append(_saved_expense(expense_row("groc01", "93", category="Groceries")))
+        await finance._send_card_use_warning(expense_row("food01", "10", category="Food"))
+        self.assertEqual(telegram.messages, [])
+
+    async def test_a_food_purchase_does_not_say_the_groceries_limit_was_reached(self):
+        finance, sheets, telegram = self._ready(
+            capped_config(
+                ["Sample Visa", "Me", "Groceries", "100", "TRUE"],
+                ["Sample Visa", "Me", "Food", "100", "TRUE"],
+            )
+        )
+        sheets.records.append(_saved_expense(expense_row("groc01", "100", category="Groceries")))
+        await finance._send_card_use_warning(expense_row("food01", "10", category="Food"))
+        self.assertEqual(telegram.messages, [])
+
+    async def test_each_limit_sends_its_own_first_note(self):
+        finance, sheets, telegram = self._ready(
+            capped_config(
+                ["Sample Visa", "Me", "Groceries", "100", "TRUE"],
+                ["Sample Visa", "Me", "Food", "100", "TRUE"],
+            )
+        )
+        await finance._append_or_hold_duplicate(FakeUpdate(), expense_row("groc01", "90", category="Groceries"))
+        await finance._append_or_hold_duplicate(FakeUpdate(), expense_row("food01", "90", category="Food"))
+        self.assertEqual(
+            [message["text"] for message in telegram.messages],
+            [
+                '<a href="tg://user?id=111">Me</a> Sample Visa is at 90% of its $100.00 Groceries limit. $90.00 is used in this cycle.',
+                '<a href="tg://user?id=111">Me</a> Sample Visa is at 90% of its $100.00 Food limit. $90.00 is used in this cycle.',
+            ],
+        )
+        self.assertEqual(sheets.state["card_limit_note:groc01"], "yes")
+        self.assertEqual(sheets.state["card_limit_note:food01"], "yes")
+        self.assertEqual(sheets.state["card_limit_90_opened:2026-07-01:Me:Sample Visa:Groceries:All"], "yes")
+        self.assertEqual(sheets.state["card_limit_90_opened:2026-07-01:Me:Sample Visa:Food:All"], "yes")
+
+    async def test_card_only_spend_does_not_quote_a_category_limit(self):
+        finance, sheets, telegram = self._ready(capped_config(["Sample Visa", "Me", "Groceries", "100", "TRUE"]))
+        sheets.records.append(_saved_expense(expense_row("groc01", "93", category="Groceries")))
+        await finance._send_card_use_warning(
+            CardUsageRow(
+                entry_id="claim1",
+                timestamp=datetime(2026, 7, 10, 12, 0, tzinfo=SINGAPORE_TZ),
+                logged_by="Me",
+                raw_input="sample claim",
+                amount=Decimal("5"),
+                payment_method="Sample Visa",
+                description="Sample clinic",
+                usage_type="Claimable",
+                status="Confirmed",
+                telegram_chat_id=-100,
+                telegram_message_id=1,
+                payment_owner="Me",
+                kept_category="Groceries",
+            )
+        )
+        self.assertEqual(telegram.messages, [])
+
+    async def test_a_paywave_purchase_does_not_trip_an_online_limit(self):
+        config = parse_payment_config(
+            [
+                ["Payment Method", "Owner", "Type", "Cycle Type", "Cycle Start Day", "Active"],
+                ["Sample Visa", "Me", "Credit Card", "Calendar", "1", "TRUE"],
+            ],
+            [
+                ["Payment Method", "Owner", "Category", "Payment Channel", "Limit Amount", "Active"],
+                ["Sample Visa", "Me", "Groceries", "Online", "100", "TRUE"],
+            ],
+        )
+        finance, sheets, telegram = self._ready(config)
+        sheets.records.append(
+            _saved_expense(expense_row("groc01", "93", category="Groceries", payment_channel="Online"))
+        )
+        await finance._send_card_use_warning(
+            expense_row("groc02", "1", category="Groceries", payment_channel="PayWave")
+        )
+        self.assertEqual(telegram.messages, [])
+        await finance._send_card_use_warning(
+            expense_row("groc03", "1", category="Groceries", payment_channel="Online")
+        )
+        self.assertEqual(len(telegram.messages), 1)
+        self.assertIn("Groceries", telegram.messages[0]["text"])

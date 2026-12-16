@@ -2530,7 +2530,13 @@ class FinanceBot:
             return
         if warning is None:
             return
-        opened_key = card_limit_opened_key(warning.owner, warning.payment_method, warning.period_start)
+        opened_key = card_limit_opened_key(
+            warning.owner,
+            warning.payment_method,
+            warning.period_start,
+            warning.limit_category,
+            warning.limit_channel,
+        )
         wrote_opened = False
         self.sheets.set_state_value(self.settings.bot_state_sheet, note_key, "yes")
         if warning.kind is CardWarningKind.FIRST and self.sheets.get_state_value(self.settings.bot_state_sheet, opened_key) != "yes":
@@ -2574,11 +2580,30 @@ class FinanceBot:
             records = _include_card_use(records, _expense_record(row))
         items = build_card_summary(config, records, owner, when, usage_records)
         item = next((candidate for candidate in items if candidate.payment_method.name.casefold() == method.name.casefold()), None)
-        opened = False
-        if item is not None:
-            opened_key = card_limit_opened_key(item.payment_method.owner, item.payment_method.name, item.period_start)
-            opened = self.sheets.get_state_value(self.settings.bot_state_sheet, opened_key) == "yes"
-        return card_use_warning(items, method.name, opened)
+        if item is None:
+            return None
+        card_only = isinstance(row, CardUsageRow)
+        category = "" if card_only else str(getattr(row, "category", "") or "")
+        channel = str(getattr(row, "payment_channel", "") or "")
+
+        def opened_for(limit_category: str, limit_channel: str) -> bool:
+            opened_key = card_limit_opened_key(
+                item.payment_method.owner,
+                item.payment_method.name,
+                item.period_start,
+                limit_category,
+                limit_channel,
+            )
+            return self.sheets.get_state_value(self.settings.bot_state_sheet, opened_key) == "yes"
+
+        return card_use_warning(
+            items,
+            method.name,
+            category=category,
+            channel=channel,
+            card_only=card_only,
+            opened_for=opened_for,
+        )
 
     def _pending_extractions_message(self, expenses, logged_by: str, update: Update, reason: str, title: str) -> str:
         lines = [title]

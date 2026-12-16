@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import calendar
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation, Overflow
@@ -244,12 +245,19 @@ class CardLimitWarning:
     spent: Decimal
     limit_amount: Decimal
     percent: Decimal
+    limit_category: str
+    limit_channel: str
 
 
 def card_use_warning(
     items: list[CardSummaryItem],
     payment_method: str,
-    opened: bool,
+    opened: bool = False,
+    *,
+    category: str = "",
+    channel: str = "",
+    card_only: bool = False,
+    opened_for: Callable[[str, str], bool] | None = None,
 ) -> CardLimitWarning | None:
     item = next(
         (candidate for candidate in items if candidate.payment_method.name.casefold() == payment_method.casefold()),
@@ -257,9 +265,11 @@ def card_use_warning(
     )
     if item is None:
         return None
-    usage = _strictest_reached_limit(item)
+    usage = _strictest_reached_limit(item, category=category, channel=channel, card_only=card_only)
     if usage is None:
         return None
+    if opened_for is not None:
+        opened = opened_for(usage.limit.category, usage.limit.payment_channel)
     percent = usage.percent
     if percent >= CARD_LIMIT_REACHED_PERCENT:
         kind = CardWarningKind.REACHED
@@ -277,11 +287,19 @@ def card_use_warning(
         spent=usage.spent,
         limit_amount=usage.limit.amount,
         percent=percent,
+        limit_category=usage.limit.category,
+        limit_channel=usage.limit.payment_channel,
     )
 
 
-def card_limit_opened_key(owner: str, payment_method: str, period_start: date) -> str:
-    return f"card_limit_90_opened:{period_start.isoformat()}:{owner}:{payment_method}"
+def card_limit_opened_key(
+    owner: str,
+    payment_method: str,
+    period_start: date,
+    category: str,
+    channel: str,
+) -> str:
+    return f"card_limit_90_opened:{period_start.isoformat()}:{owner}:{payment_method}:{category}:{channel}"
 
 
 def card_use_note_key(entry_id: str) -> str:
@@ -290,23 +308,49 @@ def card_use_note_key(entry_id: str) -> str:
 
 def format_card_limit_warning(warning: CardLimitWarning) -> str:
     card = warning.payment_method
+    name = _warning_limit_name(warning.limit_category)
     if warning.kind is CardWarningKind.REACHED:
-        return f"{card} has reached its limit. Use another card for your next purchase."
+        return f"{card} has reached its {name}. Use another card for your next purchase."
     spent = f"${warning.spent:,.2f}"
     limit = f"${warning.limit_amount:,.2f}"
     percent = f"{warning.percent:.0f}"
     if warning.kind is CardWarningKind.FIRST:
-        return f"{card} is at {percent}% of its {limit} limit. {spent} is used in this cycle."
+        return f"{card} is at {percent}% of its {limit} {name}. {spent} is used in this cycle."
     if warning.kind is CardWarningKind.REPEAT:
-        return f"{card} is at {percent}% of its limit. {spent} of {limit} is used in this cycle."
+        return f"{card} is at {percent}% of its {name}. {spent} of {limit} is used in this cycle."
     raise ValueError(f"Unknown card warning kind: {warning.kind}")
 
 
-def _strictest_reached_limit(item: CardSummaryItem) -> CardLimitUsage | None:
-    reached = [usage for usage in item.limits if usage.percent >= CARD_LIMIT_WARNING_PERCENT]
+def _warning_limit_name(category: str) -> str:
+    if category.casefold() == "all":
+        return "limit"
+    return f"{category} limit"
+
+
+def _strictest_reached_limit(
+    item: CardSummaryItem,
+    *,
+    category: str,
+    channel: str,
+    card_only: bool,
+) -> CardLimitUsage | None:
+    reached = [
+        usage
+        for usage in item.limits
+        if usage.percent >= CARD_LIMIT_WARNING_PERCENT
+        and _purchase_counts_toward(usage.limit, category, channel, card_only)
+    ]
     if not reached:
         return None
     return max(reached, key=lambda usage: usage.percent)
+
+
+def _purchase_counts_toward(limit: CardLimit, category: str, channel: str, card_only: bool) -> bool:
+    if card_only:
+        category_matches = limit.category.casefold() == "all"
+    else:
+        category_matches = limit.category.casefold() == "all" or limit.category.casefold() == category.casefold()
+    return category_matches and _matches_limit_channel(channel, limit.payment_channel)
 
 
 def _parse_payment_methods(rows: list[list[str]]) -> list[PaymentMethod]:

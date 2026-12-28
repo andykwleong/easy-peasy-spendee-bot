@@ -120,7 +120,8 @@ class Context:
         return self._categories
 
     def has_income_misc(self):
-        return INCOME_MISC in self._categories
+        wanted = INCOME_MISC.casefold()
+        return any(str(name).casefold() == wanted for name in self._categories)
 
     def channels_for(self, owner, payment_method):
         return self.config.channel_options_for(owner, payment_method)
@@ -1725,6 +1726,19 @@ class EmailMailTests(unittest.TestCase):
         self.assertIn("Income - misc", missing_category.text)
         self.assertEqual(missing_category.category, "")
 
+    def test_income_misc_matches_the_sheet_spelling(self):
+        decision = decide(
+            PAYNOW_SUBJECT,
+            PAYNOW_BODY,
+            config_with(),
+            categories=("Food", "Income - Misc"),
+        )
+        self.assertEqual(decision.action, "log", decision.text)
+        self.assertEqual(decision.category, "Income - Misc")
+        row = build_expense_row(decision, chat_id=-100, now=datetime(2026, 10, 5, 9, 0, tzinfo=SINGAPORE))
+        self.assertEqual(row.category, "Income - Misc")
+        self.assertEqual(row.transaction_type, "Income")
+
 
 FIXTURE_A = """Dear Valued Customer,
 
@@ -1821,6 +1835,38 @@ class ForeignEmailTests(unittest.TestCase):
         self.assertIn(decision.fx_note, row.description)
         self.assertIn(decision.fx_note, row.raw_input)
         self.assertIn(decision.fx_note, email_logged_text(row))
+
+    def test_a_currency_code_against_the_digits_keeps_its_currency(self):
+        cases = (
+            ("100THB", "THB", "100.00", "2026-11-27", "0.037996"),
+            ("12.00GBP", "GBP", "12.00", "2026-11-27", "1.7000"),
+            ("5USD", "USD", "5.00", "2026-11-27", "1.2900"),
+        )
+        for token, currency, amount, when, rate in cases:
+            with self.subTest(token=token):
+                clear_rate_cache()
+
+                def fetch(url, currency=currency, when=when, rate=rate):
+                    self.assertIn(f"/{currency.casefold()}/", url)
+                    self.assertIn(f"date={when}", url)
+                    return json.dumps(
+                        {"date": when, "base": currency, "quote": "SGD", "rate": rate}
+                    )
+
+                body = "\n".join(
+                    (
+                        "Transaction date: 27/11/26",
+                        f"Transaction amount: {token}",
+                        "Account number: XXXX-XXXX-XXXX-1111",
+                        "Transaction details: SAMPLE SHOP",
+                    )
+                )
+                decision = decide("Card charge", body, fx_cards(), fx_fetch=fetch)
+                self.assertEqual(decision.action, "log", decision.text)
+                self.assertEqual(decision.original_currency, currency)
+                self.assertEqual(decision.original_amount, Decimal(amount))
+                self.assertEqual(decision.amount, _estimate(amount, rate))
+                self.assertIn(f"{currency} {amount}", decision.fx_note)
 
     def test_fixture_b_logs_thb_as_an_sgd_estimate(self):
         decision = decide("Card charge", FIXTURE_B, fx_cards(), fx_fetch=_rates)

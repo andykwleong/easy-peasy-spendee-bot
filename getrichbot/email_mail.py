@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import uuid
@@ -60,6 +61,7 @@ REASON_BILL_PAYMENT = "bill_payment"
 REASON_BILL_DUE = "bill_due"
 REASON_MARKETING = "marketing"
 REASON_NOT_PURCHASE = "not_purchase"
+REASON_NOTICE = "notice"
 REASON_UNKNOWN = "unknown_format"
 DECIDE_MAIL_REASONS = (
     REASON_LOGGED,
@@ -215,6 +217,59 @@ _STATEMENT_SUBJECT_RE = re.compile(
     re.IGNORECASE,
 )
 _AMEX_MARKETING_RE = re.compile(r"servicing mail from american express", re.IGNORECASE)
+_NOTICE_SUBJECTS = (
+    "Removed from Apple Pay",
+    "Card Wallet Removal",
+    "provide your feedback",
+    "Rewards Redemption",
+    "Frequent Flyer Miles",
+)
+_NOTICE_SENDERS = ("serviceinfo@dbs.com",)
+_TRANSACTION_REF_RE = re.compile(
+    r"\btransaction\s+ref(?:erence)?\s*[:\-]?\s*([A-Za-z0-9][A-Za-z0-9\-]{3,})",
+    re.IGNORECASE,
+)
+_DBS_SP_REF_RE = re.compile(r"\b(SP\d{4,})\b")
+_NETS_REF_RE = re.compile(
+    r"\b(?:nets|duitnow)\b.{0,80}?\b(?:ref(?:erence)?|txn(?:\s*id)?|transaction\s+id)\s*[:\-]?\s*([A-Za-z0-9][A-Za-z0-9\-]{3,})",
+    re.IGNORECASE | re.DOTALL,
+)
+_LABELED_REF_RE = re.compile(
+    r"\b(?:ref(?:erence)?|txn(?:\s*id)?)\s*[:\-]\s*([A-Za-z0-9][A-Za-z0-9\-]{3,})",
+    re.IGNORECASE,
+)
+_BANK_CLOCK_RES = (
+    re.compile(
+        r"date\s*&\s*time\s*:\s*.*?\b(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"transaction\s+time\s*:?\s*(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)", re.IGNORECASE),
+    re.compile(r"\bat\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)", re.IGNORECASE),
+    re.compile(r"\b(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:SGT|\(SGT\))", re.IGNORECASE),
+    re.compile(r"(?<![:\d])(\d{1,2}:\d{2}(?::\d{2})?\s*[AP]M)\b", re.IGNORECASE),
+    re.compile(
+        r"\b\d{1,2}\s+[A-Za-z]{3,9}(?:\s+\d{2,4})?\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\b",
+        re.IGNORECASE,
+    ),
+)
+UOB_DUPLICATE_ASK = (
+    "This UOB card alert looks the same as one already logged. I have not logged it again. "
+    "Reply to this message with log it to log this payment, or skip to leave it."
+)
+
+
+def uob_duplicate_ask(decision: EmailDecision) -> str:
+    amount = decision.amount if decision.amount is not None else Decimal("0")
+    shop = " ".join((decision.shop or "this shop").split())
+    if decision.expense_date is not None:
+        when = f"{decision.expense_date.day} {decision.expense_date.strftime('%b %Y')}"
+    else:
+        when = "that day"
+    return (
+        f"This UOB card alert looks the same as one already logged: "
+        f"${amount:.2f} at {shop} on {when}. I have not logged it again. "
+        "Reply to this message with log it to log this payment, or skip to leave it."
+    )
 _PURCHASE_CUE_RE = re.compile(
     r"\ba transaction of\b|\bwas charged\b|\bwas debited\b|\bcard transaction\b|"
     r"\bnets scan\b|\bnets qr\b|\bhas been approved\b|\bhas been made\b",
@@ -757,6 +812,19 @@ def _reversal_decision(body: str, today: date, *, fx_fetch=None) -> EmailDecisio
     )
 
 
+def income_misc_category(categories: tuple[str, ...]) -> str:
+    """The sheet's Income - misc name, ignoring capital letters."""
+    wanted = INCOME_MISC.casefold()
+    for name in categories or ():
+        if str(name).casefold() == wanted:
+            return str(name)
+    return ""
+
+
+def is_income_misc_category(category: str) -> bool:
+    return str(category or "").casefold() == INCOME_MISC.casefold()
+
+
 def _income_decision(
     kind: str,
     body: str,
@@ -765,12 +833,13 @@ def _income_decision(
     categories: tuple[str, ...],
     today: date,
 ) -> EmailDecision:
-    if INCOME_MISC not in categories:
+    category = income_misc_category(categories)
+    if not category:
         return EmailDecision(
             action="ask",
             kind=kind,
             text=(
-                "I have not logged this. The sheet has no category named exactly "
+                "I have not logged this. The sheet has no category named "
                 "Income - misc, and I will not invent one."
             ),
             reason=REASON_NO_INCOME_MISC,
@@ -797,7 +866,7 @@ def _income_decision(
         kind=kind,
         amount=amount,
         expense_date=_mail_date(body, today) or today,
-        category=INCOME_MISC,
+        category=category,
         logged_by=logged_by,
         description=description,
         reason=REASON_LOGGED,
@@ -871,11 +940,23 @@ def _skip_decision(
         return _skip(REASON_BILL_DUE)
     if _NOT_PURCHASE_RE.search(text):
         return _skip(REASON_NOT_PURCHASE)
+    if _notice_mail(subject, addresses):
+        return _skip(REASON_NOTICE)
     if _GIRO_DEDUCTION_RE.search(text):
         return _skip(REASON_GIRO)
     if _own_transfer(subject, body, own_accounts):
         return _skip(REASON_OWN_ACCOUNT)
     return None
+
+
+def _notice_mail(subject: str, addresses: tuple[str, ...]) -> bool:
+    text = subject or ""
+    if any(phrase in text for phrase in _NOTICE_SUBJECTS):
+        return True
+    folded = text.casefold()
+    if any(phrase.casefold() in folded for phrase in _NOTICE_SUBJECTS):
+        return True
+    return _address_is(addresses, _NOTICE_SENDERS)
 
 
 def _is_received_transfer(subject: str, body: str) -> bool:
@@ -1477,3 +1558,152 @@ def _normalize_subject(subject: str) -> str:
 
 def _entry_id() -> str:
     return uuid.uuid4().hex[:6]
+
+
+@dataclass(frozen=True)
+class AlertMatch:
+    kind: str
+    key: str
+
+
+def alert_match(
+    subject: str,
+    body: str,
+    addresses: tuple[str, ...],
+    decision: EmailDecision,
+) -> AlertMatch:
+    """Same-alert key for a second forwarded copy. Who forwarded it is not used."""
+    reference = _bank_reference(subject, body, addresses)
+    if reference:
+        return AlertMatch("ref", _alert_key("ref", reference.casefold()))
+    sender = _bank_sender(addresses)
+    amount = _alert_amount(decision)
+    ending = _alert_ending(body, decision)
+    payee = _alert_payee(decision, body)
+    when = decision.expense_date.isoformat() if decision.expense_date else ""
+    clock = _bank_clock(body)
+    subject_key = _normalize_subject(subject)
+    if clock and sender and amount and when and ending and payee:
+        return AlertMatch(
+            "timed",
+            _alert_key("timed", sender, subject_key, amount, when, clock, ending, payee),
+        )
+    if _uob_card_alert(subject, addresses, decision) and sender and amount and when and ending and payee:
+        return AlertMatch(
+            "uob",
+            _alert_key("uob", sender, subject_key, amount, when, ending, payee),
+        )
+    return AlertMatch("", "")
+
+
+def alert_state_key(match: AlertMatch) -> str:
+    return f"email_alert:{match.key}" if match.key else ""
+
+
+def _alert_key(*parts: str) -> str:
+    raw = "|".join(parts)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _bank_reference(subject: str, body: str, addresses: tuple[str, ...]) -> str:
+    text = f"{subject or ''}\n{body or ''}"
+    host = _bank_host(addresses)
+    if _host_is_bank(host, "dbs.com"):
+        found = _TRANSACTION_REF_RE.search(text)
+        if found:
+            return found.group(1)
+        found = _DBS_SP_REF_RE.search(text)
+        if found:
+            return found.group(1)
+        if "nets" in text.casefold():
+            found = _NETS_REF_RE.search(text) or _LABELED_REF_RE.search(text)
+            if found:
+                return found.group(1)
+        return ""
+    if _host_is_bank(host, "ocbc.com") and "duitnow" in text.casefold():
+        found = _NETS_REF_RE.search(text) or _LABELED_REF_RE.search(text) or _TRANSACTION_REF_RE.search(text)
+        if found:
+            return found.group(1)
+    return ""
+
+
+def _bank_host(addresses: tuple[str, ...]) -> str:
+    sender = _bank_sender(addresses)
+    if not sender or "@" not in sender:
+        return ""
+    return sender.split("@")[-1]
+
+
+def _host_is_bank(host: str, name: str) -> bool:
+    return host == name or host.endswith("." + name)
+
+
+def _bank_clock(body: str) -> str:
+    text = _without_forward_dates(body)
+    for regex in _BANK_CLOCK_RES:
+        found = regex.search(text)
+        if found:
+            return _normalize_clock(found.group(1))
+    return ""
+
+
+def _normalize_clock(raw: str) -> str:
+    text = " ".join((raw or "").upper().split())
+    match = re.match(r"(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AP]M)?", text)
+    if match is None:
+        return ""
+    hour = int(match.group(1))
+    minute = match.group(2)
+    second = match.group(3)
+    suffix = match.group(4) or ""
+    if suffix == "PM" and hour < 12:
+        hour += 12
+    if suffix == "AM" and hour == 12:
+        hour = 0
+    clock = f"{hour:02d}:{minute}"
+    if second is not None:
+        return f"{clock}:{second}"
+    return clock
+
+
+def _bank_sender(addresses: tuple[str, ...]) -> str:
+    for address in addresses or ():
+        host = str(address or "").split("@")[-1].casefold().strip().strip(">")
+        if any(host == name or host.endswith("." + name) for name in _BANK_HOSTS):
+            return str(address).casefold().strip()
+    return ""
+
+
+def _alert_amount(decision: EmailDecision) -> str:
+    amount = decision.original_amount or decision.amount
+    if amount is None:
+        return ""
+    return f"{amount:.2f}"
+
+
+def _alert_ending(body: str, decision: EmailDecision) -> str:
+    if decision.last4:
+        return decision.last4
+    accounts = _ACCOUNT_ENDING_RE.findall(body or "") + _ACCOUNT_MASKED_RE.findall(body or "")
+    if len(set(accounts)) == 1:
+        return accounts[0]
+    return ""
+
+
+def _alert_payee(decision: EmailDecision, body: str = "") -> str:
+    if decision.kind in {"paynow", "refund", "dividend", "interest"} or is_income_misc_category(decision.category):
+        from_parties, _to_parties = _parties(body)
+        names = [" ".join(party[0].split()) for party in from_parties if party[0]]
+        if names:
+            return names[0].casefold()
+    return " ".join((decision.shop or decision.description or "").split()).casefold()
+
+
+def _uob_card_alert(subject: str, addresses: tuple[str, ...], decision: EmailDecision) -> bool:
+    if not decision.last4:
+        return False
+    sender = _bank_sender(addresses)
+    host = sender.split("@")[-1] if sender else ""
+    if host == "uobgroup.com" or host.endswith(".uobgroup.com"):
+        return True
+    return "uob" in _normalize_subject(subject)

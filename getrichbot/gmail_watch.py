@@ -20,6 +20,10 @@ from google.auth.exceptions import RefreshError
 from getrichbot import categories as category_lists
 from getrichbot.email_mail import REASON_DUPLICATE
 from getrichbot.email_mail import REASON_LOGGED
+from getrichbot.email_mail import uob_duplicate_ask
+from getrichbot.email_mail import alert_match
+from getrichbot.email_mail import alert_state_key
+from getrichbot.email_mail import is_income_misc_category
 from getrichbot.email_mail import REASON_NOT_FOUND
 from getrichbot.email_mail import REASON_NOT_WRITTEN
 from getrichbot.email_mail import REASON_NO_INCOME_MISC
@@ -86,6 +90,7 @@ HISTORY_KEY = "gmail_history_id"
 PAUSED_KEY = "gmail_paused"
 BACKLOG_KEY = "gmail_backlog_ids"
 FX_HOLD_KEY = "fx_hold"
+UOB_DUP_KEY = "uob_duplicate_hold"
 PENDING_CHANNEL_KEY = "gmail_pending_channel"
 GMAIL_STOPPED_KEY = "gmail_reading_stopped"
 GMAIL_STOPPED_TEXT = "Gmail reading has stopped. You need to sign in again."
@@ -793,9 +798,154 @@ class EmailService:
             )
             return [text] if text else []
         if decision.action == "log":
+            held = self._same_alert(decision, message_id, subject, body, addresses, sender)
+            if held is not None:
+                return held
             text = self._write(decision, message_id, subject, sender, body, addresses)
+            if self.state.get(_message_key(message_id)) == "logged":
+                self._remember_alert(decision, subject, body, addresses)
             return [text] if text else []
         return []
+
+    def _same_alert(
+        self,
+        decision: EmailDecision,
+        message_id: str,
+        subject: str,
+        body: str,
+        addresses: tuple[str, ...],
+        sender: str,
+    ) -> list[str] | None:
+        match = alert_match(subject, body, addresses, decision)
+        key = alert_state_key(match)
+        if not key or not self.state.get(key):
+            return None
+        if match.kind == "uob":
+            self.state.set(_message_key(message_id), "asked")
+            self._remember_uob_duplicate(message_id, uob_duplicate_ask(decision))
+            self._record_eval(
+                message_id,
+                sender,
+                subject,
+                result="fail",
+                reason=REASON_DUPLICATE,
+                body=body,
+                addresses=addresses,
+                logged_at=decision.logged_at,
+            )
+            return [uob_duplicate_ask(decision)]
+        self.state.set(_message_key(message_id), skip_marker(REASON_DUPLICATE))
+        return []
+
+    def _remember_alert(
+        self,
+        decision: EmailDecision,
+        subject: str,
+        body: str,
+        addresses: tuple[str, ...],
+    ) -> None:
+        match = alert_match(subject, body, addresses, decision)
+        key = alert_state_key(match)
+        if not key:
+            return
+        try:
+            self.state.set(key, "logged")
+        except Exception:
+            LOGGER.exception("Could not store the same-alert marker. The purchase is still logged.")
+
+    def _uob_holds(self) -> list[dict]:
+        raw = self.state.get(UOB_DUP_KEY) or ""
+        if not raw:
+            return []
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        if isinstance(payload, dict) and payload.get("message_id"):
+            return [payload]
+        if isinstance(payload, list):
+            return [item for item in payload if isinstance(item, dict) and item.get("message_id")]
+        return []
+
+    def _save_uob_holds(self, holds: list[dict]) -> None:
+        self.state.set(UOB_DUP_KEY, json.dumps(holds) if holds else "")
+
+    def _remember_uob_duplicate(self, message_id: str, ask: str) -> None:
+        """Keep every open UOB duplicate question.
+
+        Each marker keeps the Gmail message id and the question text. It does
+        not keep the mail body or the card number. There is no timer. A restart
+        still lets a reply finish that question. Answering clears that one.
+        """
+        holds = [item for item in self._uob_holds() if str(item.get("message_id") or "") != message_id]
+        holds.append({"message_id": message_id, "ask": ask})
+        try:
+            self._save_uob_holds(holds)
+        except Exception:
+            LOGGER.exception("Could not store the UOB duplicate question.")
+
+    def remember_uob_question_message(self, text: str, telegram_message_id: int | str) -> None:
+        holds = self._uob_holds()
+        wanted = str(telegram_message_id)
+        for item in holds:
+            if str(item.get("ask") or "") == text and not item.get("telegram_message_id"):
+                item["telegram_message_id"] = wanted
+                try:
+                    self._save_uob_holds(holds)
+                except Exception:
+                    LOGGER.exception("Could not store the UOB question message id.")
+                return
+
+    def open_uob_duplicate_reply(self, text: str) -> bool:
+        lowered = " ".join((text or "").casefold().split())
+        return lowered in {"log it", "skip"} and bool(self._uob_holds())
+
+    def complete_uob_duplicate_reply(self, text: str, reply_to_message_id: int | str | None = None) -> str | None:
+        holds = self._uob_holds()
+        if not holds:
+            return None
+        lowered = " ".join((text or "").casefold().split())
+        if lowered not in {"log it", "skip"}:
+            return None
+        chosen = None
+        if reply_to_message_id is not None:
+            wanted = str(reply_to_message_id)
+            for item in holds:
+                if str(item.get("telegram_message_id") or "") == wanted:
+                    chosen = item
+                    break
+        if chosen is None and len(holds) == 1 and reply_to_message_id is None:
+            chosen = holds[0]
+        if chosen is None:
+            return "Reply to the UOB question for that payment with log it or skip."
+        message_id = str(chosen.get("message_id") or "")
+        remaining = [item for item in holds if str(item.get("message_id") or "") != message_id]
+        if lowered == "skip":
+            self.state.set(_message_key(message_id), skip_marker(REASON_DUPLICATE))
+            self._save_uob_holds(remaining)
+            return "I have not logged that UOB card alert."
+        try:
+            fetched = self.mailbox.fetch(message_id)
+        except Exception as exc:
+            if _is_not_found(exc) or isinstance(exc, KeyError):
+                self.state.set(_message_key(message_id), "skipped")
+                self._save_uob_holds(remaining)
+                return "That mail is no longer in the mailbox, so nothing was logged."
+            LOGGER.exception("Could not read the UOB card alert to log it.")
+            return "I could not read that mail just now. Nothing was logged."
+        subject, body, addresses = fetched[0], fetched[1], tuple(fetched[2])
+        sender = fetched[3] if len(fetched) > 3 else ""
+        if not sender and addresses:
+            sender = str(addresses[0])
+        logged_at = self._amex_logged_at(addresses, fetched)
+        decision = self._decide(subject, body, addresses, logged_at)
+        if decision.action != "log":
+            return decision.text or "I could not log that UOB card alert."
+        written = self._write(decision, message_id, subject, sender, body, addresses)
+        if self.state.get(_message_key(message_id)) == "logged":
+            self._remember_alert(decision, subject, body, addresses)
+            self._save_uob_holds(remaining)
+        return written
 
     def _reverse(self, decision: EmailDecision) -> tuple[bool, str]:
         try:
@@ -831,7 +981,7 @@ class EmailService:
         body: str = "",
         addresses: tuple[str, ...] = (),
     ) -> str:
-        if decision.category == INCOME_MISC and not self.context.has_income_misc():
+        if is_income_misc_category(decision.category) and not self.context.has_income_misc():
             self.state.set(_message_key(message_id), "asked")
             self._record_eval(
                 message_id,
@@ -844,7 +994,7 @@ class EmailService:
                 logged_at=decision.logged_at,
             )
             return (
-                "I have not logged this. The sheet has no category named exactly "
+                "I have not logged this. The sheet has no category named "
                 "Income - misc, and I will not invent one."
             )
         row = build_expense_row(decision, chat_id=self.config.chat_id, now=self._now())
@@ -1621,7 +1771,8 @@ class BotEmailContext:
         return tuple(category_lists.ALL_CATEGORIES)
 
     def has_income_misc(self) -> bool:
-        return INCOME_MISC in self.categories()
+        wanted = INCOME_MISC.casefold()
+        return any(str(name).casefold() == wanted for name in self.categories())
 
     def channels_for(self, owner: str, payment_method: str) -> tuple[str, ...]:
         return self.bot._load_payment_config().channel_options_for(owner, payment_method)

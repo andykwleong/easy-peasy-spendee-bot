@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 
 from getrichbot.bot import SINGAPORE_TZ
 from getrichbot.bot import FinanceBot
 from getrichbot.cards import parse_payment_config
+from getrichbot.email_mail import INCOME_MISC
+from getrichbot.email_mail import UOB_DUPLICATE_ASK
 from getrichbot.gmail_watch import HISTORY_KEY
 from getrichbot.gmail_watch import EmailService
 from getrichbot.models import ExpenseRow
@@ -14,6 +17,7 @@ from test_email_mail import Context
 from test_email_mail import FakeMailbox
 from test_email_mail import MemoryState
 from test_email_mail import active_settings
+from test_email_mail import bank_addresses
 
 
 class Settings:
@@ -108,3 +112,153 @@ class EmailDuplicateTests(unittest.TestCase):
         self.assertEqual(len(sheets.rows), 1)
         self.assertEqual(sheets.rows[0].amount, Decimal("18.50"))
         self.assertEqual(state.get("gmail_message_id:same-mail"), "logged")
+
+    def _service(self, last4: str = "1111"):
+        config = parse_payment_config(
+            [
+                ["Payment Method", "Owner", "Type", "Cycle Type", "Cycle Start Day", "Active", "Last 4"],
+                ["Sample Visa", "Me", "Credit Card", "Calendar", "1", "TRUE", last4],
+            ],
+            [
+                ["Payment Method", "Owner", "Category", "Payment Channel", "Limit Amount", "Active"],
+            ],
+        )
+        mailbox = FakeMailbox()
+        state = MemoryState()
+        sheets = Sheets()
+        bot = FinanceBot(Settings(), sheets)
+        context = Context(config, ("Food", "Groceries", INCOME_MISC))
+        settings = replace(
+            active_settings(),
+            own_account_last4s="1111,2222",
+            own_account_names="PERSON A NAME, PERSON B NAME",
+        )
+        service = EmailService(
+            settings,
+            mailbox,
+            state,
+            context,
+            bot.log_email_row,
+            now=lambda: datetime(2026, 12, 4, 9, 0, tzinfo=SINGAPORE_TZ),
+        )
+        sent = []
+        service._notify = sent.append
+        service._notifier_bound = True
+        state.set(HISTORY_KEY, "100")
+        return service, mailbox, state, sheets, sent
+
+    def test_two_identical_forwarded_copies_log_once(self):
+        service, mailbox, state, sheets, sent = self._service()
+        body = "\n".join(
+            (
+                "You have received SGD 40.00 via PayNow on 04 Dec 2026 07:02 SGT.",
+                "From: SAMPLE COMPANY",
+                "To: Your DBS/ POSB account ending 1111",
+                "Transaction Ref: REF1001",
+            )
+        )
+        mailbox.added = ["copy-a", "copy-b"]
+        mailbox.messages["copy-a"] = (
+            "digibank Alerts - You've received a transfer",
+            body,
+            bank_addresses("ibanking.alert@dbs.com"),
+        )
+        mailbox.messages["copy-b"] = (
+            "Fwd: digibank Alerts - You've received a transfer",
+            body,
+            ("ibanking.alert@dbs.com", "person-b@example.com"),
+        )
+        service.process_notification("200")
+        self.assertEqual(len(sheets.rows), 1)
+        self.assertEqual(sheets.rows[0].amount, Decimal("40.00"))
+        self.assertEqual(state.get("gmail_message_id:copy-a"), "logged")
+        self.assertEqual(state.get("gmail_message_id:copy-b"), "skipped:duplicate")
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("1111", "".join(state.values.values()))
+
+    def test_two_paynow_receipts_with_a_different_ref_and_time_both_log(self):
+        service, mailbox, state, sheets, sent = self._service()
+        first = "\n".join(
+            (
+                "You have received SGD 40.00 via PayNow on 04 Dec 2026 07:02 SGT.",
+                "From: SAMPLE COMPANY",
+                "To: Your DBS/ POSB account ending 1111",
+                "Transaction Ref: REF1001",
+            )
+        )
+        second = "\n".join(
+            (
+                "You have received SGD 40.00 via PayNow on 04 Dec 2026 08:15 SGT.",
+                "From: SAMPLE COMPANY",
+                "To: Your DBS/ POSB account ending 1111",
+                "Transaction Ref: REF1002",
+            )
+        )
+        mailbox.added = ["pay-1", "pay-2"]
+        mailbox.messages["pay-1"] = (
+            "digibank Alerts - You've received a transfer",
+            first,
+            bank_addresses("ibanking.alert@dbs.com"),
+        )
+        mailbox.messages["pay-2"] = (
+            "digibank Alerts - You've received a transfer",
+            second,
+            bank_addresses("ibanking.alert@dbs.com"),
+        )
+        service.process_notification("200")
+        self.assertEqual(len(sheets.rows), 2)
+        self.assertEqual([row.amount for row in sheets.rows], [Decimal("40.00"), Decimal("40.00")])
+        self.assertEqual(state.get("gmail_message_id:pay-1"), "logged")
+        self.assertEqual(state.get("gmail_message_id:pay-2"), "logged")
+        self.assertEqual(len(sent), 2)
+
+    def test_an_own_account_transfer_is_still_skipped(self):
+        service, mailbox, state, sheets, sent = self._service()
+        body = "\n".join(
+            (
+                "You have received SGD 25.50 via FAST transfer on 05 Dec 2026 11:12 SGT.",
+                "From: PERSON B NAME",
+                "To: Your DBS/ POSB account ending 1111",
+                "Transaction Ref: REF2002",
+            )
+        )
+        mailbox.added = ["own-a", "own-b"]
+        mailbox.messages["own-a"] = (
+            "digibank Alerts - You've received a transfer",
+            body,
+            bank_addresses("ibanking.alert@dbs.com"),
+        )
+        mailbox.messages["own-b"] = (
+            "digibank Alerts - You've received a transfer",
+            body,
+            ("ibanking.alert@dbs.com", "person-b@example.com"),
+        )
+        service.process_notification("200")
+        self.assertEqual(sheets.rows, [])
+        self.assertEqual(sent, [])
+        self.assertEqual(state.get("gmail_message_id:own-a"), "skipped:own_account")
+        self.assertEqual(state.get("gmail_message_id:own-b"), "skipped:own_account")
+
+    def test_a_uob_card_alert_on_the_same_day_and_amount_asks(self):
+        service, mailbox, state, sheets, sent = self._service()
+        body = (
+            "A transaction of SGD 18.50 was made with your UOB Card ending 1111 "
+            "on 05/10/2026 at SAMPLE SHOP."
+        )
+        mailbox.added = ["uob-a", "uob-b"]
+        mailbox.messages["uob-a"] = (
+            "UOB - Transaction Alert",
+            body,
+            bank_addresses("unialerts@uobgroup.com"),
+        )
+        mailbox.messages["uob-b"] = (
+            "UOB - Transaction Alert",
+            body,
+            ("unialerts@uobgroup.com", "person-b@example.com"),
+        )
+        service.process_notification("200")
+        self.assertEqual(len(sheets.rows), 1)
+        self.assertEqual(state.get("gmail_message_id:uob-a"), "logged")
+        self.assertEqual(state.get("gmail_message_id:uob-b"), "asked")
+        self.assertEqual(sent[-1], UOB_DUPLICATE_ASK)
+        self.assertEqual(len(sent), 2)

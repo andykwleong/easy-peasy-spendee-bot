@@ -160,6 +160,18 @@ class RateTests(unittest.TestCase):
         ordinary = read_money("KFC 12", bare_numbers=True)
         self.assertEqual([(hit.kind, hit.currency, hit.amount) for hit in ordinary], [("money", "SGD", Decimal("12"))])
 
+    def test_a_letter_and_digit_code_is_not_an_amount_or_currency(self):
+        self.assertEqual(read_money("SPS0FYI304", bare_numbers=False), [])
+        self.assertEqual(read_money("Please quote SPS0FYI304 when you write.", bare_numbers=False), [])
+        self.assertEqual(read_money("FYI304", bare_numbers=False), [])
+        glued = [hit for hit in read_money("SGD231.66", bare_numbers=False) if hit.kind == "money"]
+        self.assertEqual([(hit.currency, hit.amount) for hit in glued], [("SGD", Decimal("231.66"))])
+        foreign = [hit for hit in read_money("MYR427.95", bare_numbers=False) if hit.kind == "money"]
+        self.assertEqual([(hit.currency, hit.amount) for hit in foreign], [("MYR", Decimal("427.95"))])
+        unknown = read_money("XYZ10.00", bare_numbers=False)
+        self.assertEqual(unknown[0].kind, "unknown")
+        self.assertEqual(unknown[0].token, "XYZ")
+
     def test_typed_messages_use_the_same_words(self):
         usd = parse_expense("lunch 20 USD on 27 Nov", "Me", "Me", "My wife", today=date(2026, 11, 30))
         us_dollar = parse_expense("lunch US$20", "Me", "Me", "My wife", today=date(2026, 11, 30))

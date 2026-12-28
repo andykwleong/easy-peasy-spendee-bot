@@ -120,7 +120,8 @@ class Context:
         return self._categories
 
     def has_income_misc(self):
-        return INCOME_MISC in self._categories
+        wanted = INCOME_MISC.casefold()
+        return any(str(name).casefold() == wanted for name in self._categories)
 
     def channels_for(self, owner, payment_method):
         return self.config.channel_options_for(owner, payment_method)
@@ -1724,6 +1725,19 @@ class EmailMailTests(unittest.TestCase):
         self.assertEqual(missing_category.action, "ask")
         self.assertIn("Income - misc", missing_category.text)
         self.assertEqual(missing_category.category, "")
+
+    def test_income_misc_matches_the_sheet_spelling(self):
+        decision = decide(
+            PAYNOW_SUBJECT,
+            PAYNOW_BODY,
+            config_with(),
+            categories=("Food", "Income - Misc"),
+        )
+        self.assertEqual(decision.action, "log", decision.text)
+        self.assertEqual(decision.category, "Income - Misc")
+        row = build_expense_row(decision, chat_id=-100, now=datetime(2026, 10, 5, 9, 0, tzinfo=SINGAPORE))
+        self.assertEqual(row.category, "Income - Misc")
+        self.assertEqual(row.transaction_type, "Income")
 
 
 FIXTURE_A = """Dear Valued Customer,

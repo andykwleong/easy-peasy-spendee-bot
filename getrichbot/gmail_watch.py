@@ -20,6 +20,10 @@ from google.auth.exceptions import RefreshError
 from getrichbot import categories as category_lists
 from getrichbot.email_mail import REASON_DUPLICATE
 from getrichbot.email_mail import REASON_LOGGED
+from getrichbot.email_mail import UOB_DUPLICATE_ASK
+from getrichbot.email_mail import alert_match
+from getrichbot.email_mail import alert_state_key
+from getrichbot.email_mail import is_income_misc_category
 from getrichbot.email_mail import REASON_NOT_FOUND
 from getrichbot.email_mail import REASON_NOT_WRITTEN
 from getrichbot.email_mail import REASON_NO_INCOME_MISC
@@ -793,9 +797,59 @@ class EmailService:
             )
             return [text] if text else []
         if decision.action == "log":
+            held = self._same_alert(decision, message_id, subject, body, addresses, sender)
+            if held is not None:
+                return held
             text = self._write(decision, message_id, subject, sender, body, addresses)
+            if self.state.get(_message_key(message_id)) == "logged":
+                self._remember_alert(decision, subject, body, addresses)
             return [text] if text else []
         return []
+
+    def _same_alert(
+        self,
+        decision: EmailDecision,
+        message_id: str,
+        subject: str,
+        body: str,
+        addresses: tuple[str, ...],
+        sender: str,
+    ) -> list[str] | None:
+        match = alert_match(subject, body, addresses, decision)
+        key = alert_state_key(match)
+        if not key or not self.state.get(key):
+            return None
+        if match.kind == "uob":
+            self.state.set(_message_key(message_id), "asked")
+            self._record_eval(
+                message_id,
+                sender,
+                subject,
+                result="fail",
+                reason=REASON_DUPLICATE,
+                body=body,
+                addresses=addresses,
+                logged_at=decision.logged_at,
+            )
+            return [UOB_DUPLICATE_ASK]
+        self.state.set(_message_key(message_id), skip_marker(REASON_DUPLICATE))
+        return []
+
+    def _remember_alert(
+        self,
+        decision: EmailDecision,
+        subject: str,
+        body: str,
+        addresses: tuple[str, ...],
+    ) -> None:
+        match = alert_match(subject, body, addresses, decision)
+        key = alert_state_key(match)
+        if not key:
+            return
+        try:
+            self.state.set(key, "logged")
+        except Exception:
+            LOGGER.exception("Could not store the same-alert marker. The purchase is still logged.")
 
     def _reverse(self, decision: EmailDecision) -> tuple[bool, str]:
         try:
@@ -831,7 +885,7 @@ class EmailService:
         body: str = "",
         addresses: tuple[str, ...] = (),
     ) -> str:
-        if decision.category == INCOME_MISC and not self.context.has_income_misc():
+        if is_income_misc_category(decision.category) and not self.context.has_income_misc():
             self.state.set(_message_key(message_id), "asked")
             self._record_eval(
                 message_id,
@@ -844,7 +898,7 @@ class EmailService:
                 logged_at=decision.logged_at,
             )
             return (
-                "I have not logged this. The sheet has no category named exactly "
+                "I have not logged this. The sheet has no category named "
                 "Income - misc, and I will not invent one."
             )
         row = build_expense_row(decision, chat_id=self.config.chat_id, now=self._now())
@@ -1621,7 +1675,8 @@ class BotEmailContext:
         return tuple(category_lists.ALL_CATEGORIES)
 
     def has_income_misc(self) -> bool:
-        return INCOME_MISC in self.categories()
+        wanted = INCOME_MISC.casefold()
+        return any(str(name).casefold() == wanted for name in self.categories())
 
     def channels_for(self, owner: str, payment_method: str) -> tuple[str, ...]:
         return self.bot._load_payment_config().channel_options_for(owner, payment_method)

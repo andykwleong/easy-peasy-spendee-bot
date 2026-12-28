@@ -1856,6 +1856,7 @@ function renderMonth() {
   section.append(head);
   if (state.monthNotice) section.append(el("p", "banner", state.monthNotice));
   const months = state.payload.months;
+  section.append(renderMonthSummary(months));
   section.append(renderSpendChart(months));
   const panel = el("div", "panel scroll");
   panel.append(el("h3", "", "From the raw rows"));
@@ -1876,8 +1877,35 @@ function renderMonth() {
 
 const SPEND_COLOURS = ["#1b6b45", "#e07a2f", "#1c2430", "#c4a035", "#c44747", "#5e6872", "#8a6a12", "#a33b3b"];
 
+function selectedMonth(months) {
+  return state.spendChart === "this" ? months[1] : months[0];
+}
+
+function renderMonthSummary(months) {
+  const month = selectedMonth(months);
+  const row = el("div", "month-summary");
+  row.setAttribute("role", "group");
+  row.setAttribute("aria-label", "Month totals");
+  row.append(
+    monthSummaryCard("Income", month && month.total_income, "money in", false),
+    monthSummaryCard("Spent", month && month.total_expenses, "money out", false),
+    monthSummaryCard("Left over", month && month.net, "income - spent", true)
+  );
+  return row;
+}
+
+function monthSummaryCard(label, amount, caption, leftover) {
+  const raw = amount == null || amount === "" ? "0.00" : String(amount);
+  const card = el("div", "panel month-summary-card");
+  card.append(el("div", "month-summary-label", label));
+  const value = el("strong", "month-summary-value", money(raw));
+  if (leftover) value.classList.add(raw.startsWith("-") ? "is-negative" : "is-positive");
+  card.append(value, el("div", "month-summary-caption", caption));
+  return card;
+}
+
 function renderSpendChart(months) {
-  const month = state.spendChart === "this" ? months[1] : months[0];
+  const month = selectedMonth(months);
   const panel = el("div", "panel spend-panel");
   const head = el("div", "spend-head");
   head.append(el("h3", "", "Spending by category"));

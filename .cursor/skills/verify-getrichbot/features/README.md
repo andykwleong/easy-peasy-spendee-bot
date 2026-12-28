@@ -26,7 +26,7 @@ Telegram chat is a second surface. This map does not drive it. The live bot alre
 ## Proof and skip reporting
 
 - Capture the user action and the resulting state, not only the final screen.
-- UI proof includes an ARIA snapshot and a screenshot that shows `Household money`.
+- UI proof includes an ARIA snapshot and a screenshot that shows `TallyBot`.
 - A changed row also needs `sheet-show` for that scope. The JSON must contain the same shop, amount, and category the screen shows.
 - Record the feature id in the artifact directory name.
 - The Telegram entry is unreachable here. Report the refused command `python -m getrichbot.bot` and the reason: Railway already runs the only live bot. Do not report the browser path as proof of the Telegram entry.

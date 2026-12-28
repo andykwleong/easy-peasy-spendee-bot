@@ -1,11 +1,11 @@
 ---
 name: verify-getrichbot
-description: "Drive the GetRichBot household web dashboard on a local fake-sheet server. Use to prove Transactions, Cards, Month, Eval, or delete behavior without starting the live Telegram bot or opening the Railway site."
+description: "Drive the TallyBot household web dashboard on a local fake-sheet server. Use to prove Transactions, Cards, Month, Eval, or delete behavior without starting the live Telegram bot or opening the Railway site."
 ---
 
-# Verify GetRichBot
+# Verify TallyBot
 
-The primary surface is the household web dashboard (`Household money`). Telegram chat is a second surface. This skill drives only the dashboard.
+The primary surface is the household web dashboard (`TallyBot`). Telegram chat is a second surface. This skill drives only the dashboard.
 
 Do not run `python -m getrichbot.bot`. Railway is the only live bot. A second process would steal the same Telegram connection. Do not open the production dashboard URL. The helper builds `http://127.0.0.1:<port>` and refuses any other host.
 
@@ -19,7 +19,7 @@ From the repo root:
 python3 .cursor/skills/verify-getrichbot/scripts/verify_dashboard.py launch
 ```
 
-Ready means a later `doctor` command prints `ok`, and `GET /` returns the household page with the words `Household money`. The page is locked: `GET /api/dashboard` returns 401 and the HTML does not contain `Sample cafe`.
+Ready means a later `doctor` command prints `ok`, and `GET /` returns the household page with the words `TallyBot`. The page is locked: `GET /api/dashboard` returns 401 and the HTML does not contain `Sample cafe`.
 
 What launch does:
 

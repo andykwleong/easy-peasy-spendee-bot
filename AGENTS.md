@@ -1,6 +1,14 @@
 # Project Instructions
 
-This file contains project-specific instructions for coding agents working on GetRichBot.
+This file contains project-specific instructions for coding agents working on TallyBot.
+
+## AI models (coding agents)
+
+- Never use GPT models for building in this Project (coding agents only; this does not change which model the bot uses at runtime).
+
+## Bank email rules
+
+- Before changing email parsing or mail handling, read the bank-email rules in `README.md` under **Email logging** (own-account transfers, GIRO, statements, American Express timing, NETS, and related skips).
 
 ## Working With Andy
 

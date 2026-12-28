@@ -9,7 +9,6 @@ from getrichbot.bot import SINGAPORE_TZ
 from getrichbot.bot import FinanceBot
 from getrichbot.cards import parse_payment_config
 from getrichbot.email_mail import INCOME_MISC
-from getrichbot.email_mail import UOB_DUPLICATE_ASK
 from getrichbot.gmail_watch import HISTORY_KEY
 from getrichbot.gmail_watch import EmailService
 from getrichbot.models import ExpenseRow
@@ -25,6 +24,9 @@ class Settings:
     monthly_summary_sheet = "Monthly Summary"
     bot_state_sheet = "Bot State"
     telegram_chat_id = -100
+
+    def label_for_user(self, telegram_user_id):
+        return "Me" if telegram_user_id == 123 else None
 
 
 class Sheets:
@@ -260,7 +262,8 @@ class EmailDuplicateTests(unittest.TestCase):
         self.assertEqual(len(sheets.rows), 1)
         self.assertEqual(state.get("gmail_message_id:uob-a"), "logged")
         self.assertEqual(state.get("gmail_message_id:uob-b"), "asked")
-        self.assertEqual(sent[-1], UOB_DUPLICATE_ASK)
+        self.assertIn("$18.50 at SAMPLE SHOP on 5 Oct 2026", sent[-1])
+        self.assertIn("Reply to this message with log it", sent[-1])
         self.assertEqual(len(sent), 2)
 
     def test_two_payments_to_a_payee_starting_with_sp_both_log(self):
@@ -443,3 +446,144 @@ class EmailDuplicateTests(unittest.TestCase):
         self.assertEqual(len(sheets.rows), 1)
         self.assertEqual(state.get("gmail_message_id:uob-d"), "skipped:duplicate")
         self.assertIn("not logged", skipped or "")
+
+    def _amex_body(self, amount: str, clock: str) -> str:
+        return (
+            "Card ending: ##991111\n"
+            "A transaction of SGD"
+            + amount
+            + " has been approved on your American Express Card "
+            "ending in ##991111 at SAMPLE SHOP on 6 Dec 2026 "
+            + clock
+            + "."
+        )
+
+    def test_two_amex_payments_at_different_hours_both_log(self):
+        service, mailbox, state, sheets, sent = self._service()
+        mailbox.added = ["amex-pm-8", "amex-pm-3"]
+        mailbox.messages["amex-pm-8"] = (
+            "Card Transaction Update",
+            self._amex_body("5.00", "8:15:46 PM"),
+            bank_addresses("AmericanExpress@welcome.americanexpress.com"),
+        )
+        mailbox.messages["amex-pm-3"] = (
+            "Card Transaction Update",
+            self._amex_body("5.00", "3:15:46 PM"),
+            bank_addresses("AmericanExpress@welcome.americanexpress.com"),
+        )
+        service.process_notification("200")
+        self.assertEqual(len(sheets.rows), 2)
+        self.assertEqual(state.get("gmail_message_id:amex-pm-8"), "logged")
+        self.assertEqual(state.get("gmail_message_id:amex-pm-3"), "logged")
+        self.assertEqual(len(sent), 2)
+
+    def test_two_amex_payments_am_and_pm_both_log(self):
+        service, mailbox, state, sheets, sent = self._service()
+        mailbox.added = ["amex-am", "amex-pm"]
+        mailbox.messages["amex-am"] = (
+            "Card Transaction Update",
+            self._amex_body("5.00", "8:15:46 AM"),
+            bank_addresses("AmericanExpress@welcome.americanexpress.com"),
+        )
+        mailbox.messages["amex-pm"] = (
+            "Card Transaction Update",
+            self._amex_body("5.00", "8:15:46 PM"),
+            bank_addresses("AmericanExpress@welcome.americanexpress.com"),
+        )
+        service.process_notification("200")
+        self.assertEqual(len(sheets.rows), 2)
+        self.assertEqual(state.get("gmail_message_id:amex-am"), "logged")
+        self.assertEqual(state.get("gmail_message_id:amex-pm"), "logged")
+        self.assertEqual(len(sent), 2)
+
+    def test_two_open_uob_questions_answer_the_right_payment(self):
+        service, mailbox, state, sheets, sent = self._service()
+        first = (
+            "A transaction of SGD 18.50 was made with your UOB Card ending 1111 "
+            "on 05/10/2026 at SAMPLE SHOP."
+        )
+        second = (
+            "A transaction of SGD 22.00 was made with your UOB Card ending 1111 "
+            "on 05/10/2026 at OTHER SHOP."
+        )
+        mailbox.added = ["uob-a", "uob-b", "uob-c", "uob-d"]
+        mailbox.messages["uob-a"] = (
+            "UOB - Transaction Alert",
+            first,
+            bank_addresses("unialerts@uobgroup.com"),
+        )
+        mailbox.messages["uob-b"] = (
+            "UOB - Transaction Alert",
+            first,
+            ("unialerts@uobgroup.com", "person-b@example.com"),
+        )
+        mailbox.messages["uob-c"] = (
+            "UOB - Transaction Alert",
+            second,
+            bank_addresses("unialerts@uobgroup.com"),
+        )
+        mailbox.messages["uob-d"] = (
+            "UOB - Transaction Alert",
+            second,
+            ("unialerts@uobgroup.com", "person-b@example.com"),
+        )
+        service.process_notification("200")
+        self.assertEqual(len(sheets.rows), 2)
+        self.assertEqual(state.get("gmail_message_id:uob-b"), "asked")
+        self.assertEqual(state.get("gmail_message_id:uob-d"), "asked")
+        asks = [text for text in sent if "UOB card alert" in text]
+        self.assertEqual(len(asks), 2)
+        self.assertIn("$18.50 at SAMPLE SHOP", asks[0])
+        self.assertIn("$22.00 at OTHER SHOP", asks[1])
+        service.remember_uob_question_message(asks[0], 101)
+        service.remember_uob_question_message(asks[1], 102)
+        bare = service.complete_uob_duplicate_reply("log it")
+        self.assertIn("Reply to the UOB question", bare or "")
+        self.assertEqual(len(sheets.rows), 2)
+        logged = service.complete_uob_duplicate_reply("log it", 101)
+        self.assertEqual(len(sheets.rows), 3)
+        self.assertEqual(state.get("gmail_message_id:uob-b"), "logged")
+        self.assertEqual(state.get("gmail_message_id:uob-d"), "asked")
+        self.assertIn("18.50", logged or "")
+        skipped = service.complete_uob_duplicate_reply("skip", 102)
+        self.assertEqual(len(sheets.rows), 3)
+        self.assertEqual(state.get("gmail_message_id:uob-d"), "skipped:duplicate")
+        self.assertIn("not logged", skipped or "")
+
+
+class UobReplyUserTests(unittest.IsolatedAsyncioTestCase):
+    async def test_an_unrecognised_user_cannot_log_or_skip_a_uob_question(self):
+        helper = EmailDuplicateTests()
+        service, mailbox, state, sheets, sent = helper._service()
+        body = (
+            "A transaction of SGD 18.50 was made with your UOB Card ending 1111 "
+            "on 05/10/2026 at SAMPLE SHOP."
+        )
+        mailbox.added = ["uob-a", "uob-b"]
+        mailbox.messages["uob-a"] = (
+            "UOB - Transaction Alert",
+            body,
+            bank_addresses("unialerts@uobgroup.com"),
+        )
+        mailbox.messages["uob-b"] = (
+            "UOB - Transaction Alert",
+            body,
+            ("unialerts@uobgroup.com", "person-b@example.com"),
+        )
+        service.process_notification("200")
+        bot = FinanceBot(Settings(), sheets)
+        bot.email_service = service
+        update = type("Update", (), {})()
+        update.message = type("Message", (), {"text": "log it", "replies": []})()
+
+        async def reply_text(text, **kwargs):
+            update.message.replies.append(text)
+
+        update.message.reply_text = reply_text
+        update.effective_user = type("User", (), {"id": 999})()
+        update.effective_chat = type("Chat", (), {"id": -100})()
+        handled = await bot._answer_uob_duplicate(update)
+        self.assertTrue(handled)
+        self.assertEqual(update.message.replies, ["I do not recognize this Telegram user ID yet."])
+        self.assertEqual(len(sheets.rows), 1)
+        self.assertEqual(state.get("gmail_message_id:uob-b"), "asked")

@@ -246,16 +246,30 @@ _BANK_CLOCK_RES = (
     re.compile(r"transaction\s+time\s*:?\s*(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)", re.IGNORECASE),
     re.compile(r"\bat\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)", re.IGNORECASE),
     re.compile(r"\b(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:SGT|\(SGT\))", re.IGNORECASE),
-    re.compile(r"\b(\d{1,2}:\d{2}\s*[AP]M)\b", re.IGNORECASE),
+    re.compile(r"(?<![:\d])(\d{1,2}:\d{2}(?::\d{2})?\s*[AP]M)\b", re.IGNORECASE),
     re.compile(
-        r"\b\d{1,2}\s+[A-Za-z]{3,9}(?:\s+\d{2,4})?\s+(\d{1,2}:\d{2}(?::\d{2})?)\b",
+        r"\b\d{1,2}\s+[A-Za-z]{3,9}(?:\s+\d{2,4})?\s+(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\b",
         re.IGNORECASE,
     ),
 )
 UOB_DUPLICATE_ASK = (
     "This UOB card alert looks the same as one already logged. I have not logged it again. "
-    "Reply log it to log this payment, or skip to leave it."
+    "Reply to this message with log it to log this payment, or skip to leave it."
 )
+
+
+def uob_duplicate_ask(decision: EmailDecision) -> str:
+    amount = decision.amount if decision.amount is not None else Decimal("0")
+    shop = " ".join((decision.shop or "this shop").split())
+    if decision.expense_date is not None:
+        when = f"{decision.expense_date.day} {decision.expense_date.strftime('%b %Y')}"
+    else:
+        when = "that day"
+    return (
+        f"This UOB card alert looks the same as one already logged: "
+        f"${amount:.2f} at {shop} on {when}. I have not logged it again. "
+        "Reply to this message with log it to log this payment, or skip to leave it."
+    )
 _PURCHASE_CUE_RE = re.compile(
     r"\ba transaction of\b|\bwas charged\b|\bwas debited\b|\bcard transaction\b|"
     r"\bnets scan\b|\bnets qr\b|\bhas been approved\b|\bhas been made\b",

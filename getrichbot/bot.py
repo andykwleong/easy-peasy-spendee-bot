@@ -3714,7 +3714,16 @@ class FinanceBot:
         service = self.email_service
         if service is None or update.message is None or update.effective_chat is None:
             return False
-        reply = service.complete_uob_duplicate_reply(update.message.text or "")
+        if update.effective_user is None:
+            return False
+        if not service.open_uob_duplicate_reply(update.message.text or ""):
+            return False
+        if self.settings.label_for_user(update.effective_user.id) is None:
+            await update.message.reply_text("I do not recognize this Telegram user ID yet.")
+            return True
+        reply_to = getattr(update.message, "reply_to_message", None)
+        reply_to_id = getattr(reply_to, "message_id", None) if reply_to is not None else None
+        reply = service.complete_uob_duplicate_reply(update.message.text or "", reply_to_id)
         if reply is None:
             return False
         await self._post_group_notice(
@@ -4267,6 +4276,8 @@ def main() -> None:
             mark, message_id = await deliver_group_post(send)
             if message_id is not None:
                 finance_bot.remember_email_notice(text, message_id)
+                if email_service is not None:
+                    email_service.remember_uob_question_message(text, message_id)
             if mark:
                 finance_bot.store_group_marks(logged_row_ids(text), mark)
 

@@ -172,6 +172,24 @@ class RateTests(unittest.TestCase):
         self.assertEqual(unknown[0].kind, "unknown")
         self.assertEqual(unknown[0].token, "XYZ")
 
+    def test_a_currency_code_against_the_digits_keeps_its_currency(self):
+        samples = {
+            "100THB": ("THB", Decimal("100")),
+            "12.00GBP": ("GBP", Decimal("12.00")),
+            "5USD": ("USD", Decimal("5")),
+        }
+        for text, expected in samples.items():
+            for bare in (False, True):
+                hits = [hit for hit in read_money(text, bare_numbers=bare) if hit.kind == "money"]
+                self.assertEqual([(hit.currency, hit.amount) for hit in hits], [expected], text)
+        typed = parse_expense("lunch 100THB", "Me", "Me", "My wife", today=date(2026, 11, 30))
+        self.assertEqual(typed.currency, "THB")
+        self.assertEqual(typed.amount, Decimal("100"))
+        gbp = parse_expense("lunch 12.00GBP", "Me", "Me", "My wife", today=date(2026, 11, 30))
+        self.assertEqual(gbp.currency, "GBP")
+        usd = parse_expense("lunch 5USD", "Me", "Me", "My wife", today=date(2026, 11, 30))
+        self.assertEqual(usd.currency, "USD")
+
     def test_typed_messages_use_the_same_words(self):
         usd = parse_expense("lunch 20 USD on 27 Nov", "Me", "Me", "My wife", today=date(2026, 11, 30))
         us_dollar = parse_expense("lunch US$20", "Me", "Me", "My wife", today=date(2026, 11, 30))

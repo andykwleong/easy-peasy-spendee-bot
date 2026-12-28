@@ -439,23 +439,29 @@ def _from_code(match: re.Match[str], *, typed: bool) -> MoneyHit | None:
 def _currency_code_is_an_amount(match: re.Match[str], *, unknown: bool) -> bool:
     """A letter-and-digit code such as SPS0FYI304 is not a currency amount.
 
-    A known code may sit against the digits, as in SGD231.66. An unknown
-    code may sit against an amount that has cents, as in XYZ10.00. A code
-    that starts in the middle of a longer token is never a currency.
+    A currency may sit against the digits, as in SGD231.66, 100THB, 12.00GBP,
+    or 5USD. A code that starts in the middle of a longer token is not a
+    currency. An unknown code glued to digits with no cents, such as FYI304,
+    is not an amount.
     """
     text = match.string
     code_start = match.start("code")
     code_end = match.end("code")
     before = text[code_start - 1] if code_start else ""
     after = text[code_end] if code_end < len(text) else ""
-    if before.isalnum():
+    prefix = code_start == match.start()
+    if before.isalpha():
         return False
-    if unknown and match.start() > 0 and text[match.start() - 1].isalnum():
+    if prefix and before.isdigit():
+        return False
+    if prefix and unknown and after.isdigit() and match.group("frac") is None:
+        return False
+    if not prefix and after.isalnum():
+        return False
+    if unknown and match.start() > 0 and text[match.start() - 1].isalpha():
         return False
     end = match.end()
-    if unknown and end < len(text) and text[end].isalnum():
-        return False
-    if unknown and after.isdigit() and match.group("frac") is None:
+    if unknown and end < len(text) and text[end].isalpha():
         return False
     return True
 

@@ -1836,6 +1836,38 @@ class ForeignEmailTests(unittest.TestCase):
         self.assertIn(decision.fx_note, row.raw_input)
         self.assertIn(decision.fx_note, email_logged_text(row))
 
+    def test_a_currency_code_against_the_digits_keeps_its_currency(self):
+        cases = (
+            ("100THB", "THB", "100.00", "2026-11-27", "0.037996"),
+            ("12.00GBP", "GBP", "12.00", "2026-11-27", "1.7000"),
+            ("5USD", "USD", "5.00", "2026-11-27", "1.2900"),
+        )
+        for token, currency, amount, when, rate in cases:
+            with self.subTest(token=token):
+                clear_rate_cache()
+
+                def fetch(url, currency=currency, when=when, rate=rate):
+                    self.assertIn(f"/{currency.casefold()}/", url)
+                    self.assertIn(f"date={when}", url)
+                    return json.dumps(
+                        {"date": when, "base": currency, "quote": "SGD", "rate": rate}
+                    )
+
+                body = "\n".join(
+                    (
+                        "Transaction date: 27/11/26",
+                        f"Transaction amount: {token}",
+                        "Account number: XXXX-XXXX-XXXX-1111",
+                        "Transaction details: SAMPLE SHOP",
+                    )
+                )
+                decision = decide("Card charge", body, fx_cards(), fx_fetch=fetch)
+                self.assertEqual(decision.action, "log", decision.text)
+                self.assertEqual(decision.original_currency, currency)
+                self.assertEqual(decision.original_amount, Decimal(amount))
+                self.assertEqual(decision.amount, _estimate(amount, rate))
+                self.assertIn(f"{currency} {amount}", decision.fx_note)
+
     def test_fixture_b_logs_thb_as_an_sgd_estimate(self):
         decision = decide("Card charge", FIXTURE_B, fx_cards(), fx_fetch=_rates)
         self.assertEqual(decision.action, "log", decision.text)

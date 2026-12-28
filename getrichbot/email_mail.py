@@ -229,7 +229,7 @@ _TRANSACTION_REF_RE = re.compile(
     r"\btransaction\s+ref(?:erence)?\s*[:\-]?\s*([A-Za-z0-9][A-Za-z0-9\-]{3,})",
     re.IGNORECASE,
 )
-_DBS_SP_REF_RE = re.compile(r"\b(SP[A-Z0-9]{4,})\b")
+_DBS_SP_REF_RE = re.compile(r"\b(SP\d{4,})\b")
 _NETS_REF_RE = re.compile(
     r"\b(?:nets|duitnow)\b.{0,80}?\b(?:ref(?:erence)?|txn(?:\s*id)?|transaction\s+id)\s*[:\-]?\s*([A-Za-z0-9][A-Za-z0-9\-]{3,})",
     re.IGNORECASE | re.DOTALL,
@@ -248,12 +248,13 @@ _BANK_CLOCK_RES = (
     re.compile(r"\b(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:SGT|\(SGT\))", re.IGNORECASE),
     re.compile(r"\b(\d{1,2}:\d{2}\s*[AP]M)\b", re.IGNORECASE),
     re.compile(
-        r"\b\d{1,2}\s+[A-Za-z]{3,9}(?:\s+\d{2,4})?\s+(\d{1,2}:\d{2})\b",
+        r"\b\d{1,2}\s+[A-Za-z]{3,9}(?:\s+\d{2,4})?\s+(\d{1,2}:\d{2}(?::\d{2})?)\b",
         re.IGNORECASE,
     ),
 )
 UOB_DUPLICATE_ASK = (
-    "This UOB card alert looks the same as one already logged. I have not logged it again."
+    "This UOB card alert looks the same as one already logged. I have not logged it again. "
+    "Reply log it to log this payment, or skip to leave it."
 )
 _PURCHASE_CUE_RE = re.compile(
     r"\ba transaction of\b|\bwas charged\b|\bwas debited\b|\bcard transaction\b|"
@@ -1558,13 +1559,13 @@ def alert_match(
     decision: EmailDecision,
 ) -> AlertMatch:
     """Same-alert key for a second forwarded copy. Who forwarded it is not used."""
-    reference = _bank_reference(subject, body)
+    reference = _bank_reference(subject, body, addresses)
     if reference:
         return AlertMatch("ref", _alert_key("ref", reference.casefold()))
     sender = _bank_sender(addresses)
     amount = _alert_amount(decision)
     ending = _alert_ending(body, decision)
-    payee = _alert_payee(decision)
+    payee = _alert_payee(decision, body)
     when = decision.expense_date.isoformat() if decision.expense_date else ""
     clock = _bank_clock(body)
     subject_key = _normalize_subject(subject)
@@ -1590,20 +1591,37 @@ def _alert_key(*parts: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _bank_reference(subject: str, body: str) -> str:
+def _bank_reference(subject: str, body: str, addresses: tuple[str, ...]) -> str:
     text = f"{subject or ''}\n{body or ''}"
-    found = _TRANSACTION_REF_RE.search(text)
-    if found:
-        return found.group(1)
-    found = _DBS_SP_REF_RE.search(text)
-    if found:
-        return found.group(1)
-    lowered = text.casefold()
-    if "nets" in lowered or "duitnow" in lowered:
+    host = _bank_host(addresses)
+    if _host_is_bank(host, "dbs.com"):
+        found = _TRANSACTION_REF_RE.search(text)
+        if found:
+            return found.group(1)
+        found = _DBS_SP_REF_RE.search(text)
+        if found:
+            return found.group(1)
+        if "nets" in text.casefold():
+            found = _NETS_REF_RE.search(text) or _LABELED_REF_RE.search(text)
+            if found:
+                return found.group(1)
+        return ""
+    if _host_is_bank(host, "ocbc.com") and "duitnow" in text.casefold():
         found = _NETS_REF_RE.search(text) or _LABELED_REF_RE.search(text) or _TRANSACTION_REF_RE.search(text)
         if found:
             return found.group(1)
     return ""
+
+
+def _bank_host(addresses: tuple[str, ...]) -> str:
+    sender = _bank_sender(addresses)
+    if not sender or "@" not in sender:
+        return ""
+    return sender.split("@")[-1]
+
+
+def _host_is_bank(host: str, name: str) -> bool:
+    return host == name or host.endswith("." + name)
 
 
 def _bank_clock(body: str) -> str:
@@ -1617,17 +1635,21 @@ def _bank_clock(body: str) -> str:
 
 def _normalize_clock(raw: str) -> str:
     text = " ".join((raw or "").upper().split())
-    match = re.match(r"(\d{1,2}):(\d{2})(?::\d{2})?\s*([AP]M)?", text)
+    match = re.match(r"(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AP]M)?", text)
     if match is None:
         return ""
     hour = int(match.group(1))
     minute = match.group(2)
-    suffix = match.group(3) or ""
+    second = match.group(3)
+    suffix = match.group(4) or ""
     if suffix == "PM" and hour < 12:
         hour += 12
     if suffix == "AM" and hour == 12:
         hour = 0
-    return f"{hour:02d}:{minute}"
+    clock = f"{hour:02d}:{minute}"
+    if second is not None:
+        return f"{clock}:{second}"
+    return clock
 
 
 def _bank_sender(addresses: tuple[str, ...]) -> str:
@@ -1654,7 +1676,12 @@ def _alert_ending(body: str, decision: EmailDecision) -> str:
     return ""
 
 
-def _alert_payee(decision: EmailDecision) -> str:
+def _alert_payee(decision: EmailDecision, body: str = "") -> str:
+    if decision.kind in {"paynow", "refund", "dividend", "interest"} or is_income_misc_category(decision.category):
+        from_parties, _to_parties = _parties(body)
+        names = [" ".join(party[0].split()) for party in from_parties if party[0]]
+        if names:
+            return names[0].casefold()
     return " ".join((decision.shop or decision.description or "").split()).casefold()
 
 

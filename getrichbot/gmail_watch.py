@@ -90,6 +90,7 @@ HISTORY_KEY = "gmail_history_id"
 PAUSED_KEY = "gmail_paused"
 BACKLOG_KEY = "gmail_backlog_ids"
 FX_HOLD_KEY = "fx_hold"
+UOB_DUP_KEY = "uob_duplicate_hold"
 PENDING_CHANNEL_KEY = "gmail_pending_channel"
 GMAIL_STOPPED_KEY = "gmail_reading_stopped"
 GMAIL_STOPPED_TEXT = "Gmail reading has stopped. You need to sign in again."
@@ -821,6 +822,7 @@ class EmailService:
             return None
         if match.kind == "uob":
             self.state.set(_message_key(message_id), "asked")
+            self._remember_uob_duplicate(message_id)
             self._record_eval(
                 message_id,
                 sender,
@@ -850,6 +852,64 @@ class EmailService:
             self.state.set(key, "logged")
         except Exception:
             LOGGER.exception("Could not store the same-alert marker. The purchase is still logged.")
+
+    def _remember_uob_duplicate(self, message_id: str) -> None:
+        """One open UOB duplicate question. A newer ask replaces it.
+
+        The marker keeps only the Gmail message id. It does not keep the mail
+        body or the card number. There is no timer. A restart still lets
+        log it or skip finish the question. Answering clears it.
+        """
+        try:
+            self.state.set(UOB_DUP_KEY, json.dumps({"message_id": message_id}))
+        except Exception:
+            LOGGER.exception("Could not store the UOB duplicate question.")
+
+    def complete_uob_duplicate_reply(self, text: str) -> str | None:
+        raw = self.state.get(UOB_DUP_KEY) or ""
+        if not raw:
+            return None
+        lowered = " ".join((text or "").casefold().split())
+        if lowered not in {"log it", "skip"}:
+            return None
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            self.state.set(UOB_DUP_KEY, "")
+            return None
+        if not isinstance(payload, dict):
+            self.state.set(UOB_DUP_KEY, "")
+            return None
+        message_id = str(payload.get("message_id") or "")
+        if not message_id:
+            self.state.set(UOB_DUP_KEY, "")
+            return None
+        if lowered == "skip":
+            self.state.set(_message_key(message_id), skip_marker(REASON_DUPLICATE))
+            self.state.set(UOB_DUP_KEY, "")
+            return "I have not logged that UOB card alert."
+        try:
+            fetched = self.mailbox.fetch(message_id)
+        except Exception as exc:
+            if _is_not_found(exc) or isinstance(exc, KeyError):
+                self.state.set(_message_key(message_id), "skipped")
+                self.state.set(UOB_DUP_KEY, "")
+                return "That mail is no longer in the mailbox, so nothing was logged."
+            LOGGER.exception("Could not read the UOB card alert to log it.")
+            return "I could not read that mail just now. Nothing was logged."
+        subject, body, addresses = fetched[0], fetched[1], tuple(fetched[2])
+        sender = fetched[3] if len(fetched) > 3 else ""
+        if not sender and addresses:
+            sender = str(addresses[0])
+        logged_at = self._amex_logged_at(addresses, fetched)
+        decision = self._decide(subject, body, addresses, logged_at)
+        if decision.action != "log":
+            return decision.text or "I could not log that UOB card alert."
+        written = self._write(decision, message_id, subject, sender, body, addresses)
+        if self.state.get(_message_key(message_id)) == "logged":
+            self._remember_alert(decision, subject, body, addresses)
+            self.state.set(UOB_DUP_KEY, "")
+        return written
 
     def _reverse(self, decision: EmailDecision) -> tuple[bool, str]:
         try:

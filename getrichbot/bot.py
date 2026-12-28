@@ -431,6 +431,9 @@ class FinanceBot:
         if await self._answer_email_fx(update):
             return
 
+        if await self._answer_uob_duplicate(update):
+            return
+
         logged_by = self.settings.label_for_user(update.effective_user.id)
         if logged_by is None:
             await update.message.reply_text("I do not recognize this Telegram user ID yet.")
@@ -3698,6 +3701,20 @@ class FinanceBot:
         if service is None or update.message is None or update.effective_chat is None:
             return False
         reply = service.complete_fx_reply(update.message.text or "")
+        if reply is None:
+            return False
+        await self._post_group_notice(
+            lambda: update.message.reply_text(reply),
+            reply,
+            update.effective_chat.id,
+        )
+        return True
+
+    async def _answer_uob_duplicate(self, update: Update) -> bool:
+        service = self.email_service
+        if service is None or update.message is None or update.effective_chat is None:
+            return False
+        reply = service.complete_uob_duplicate_reply(update.message.text or "")
         if reply is None:
             return False
         await self._post_group_notice(

@@ -1,6 +1,6 @@
 # Privacy
 
-GetRichBot is a private household finance assistant. It is designed for a small trusted Telegram chat, usually between two spouses, and stores confirmed expense records in a Google Sheet you control.
+TallyBot is a private household finance assistant. It is designed for a small trusted Telegram chat, usually between two spouses, and stores confirmed expense records in a Google Sheet you control.
 
 ## Data The Bot Processes
 

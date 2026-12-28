@@ -275,7 +275,7 @@ function renderLoading() {
   app.replaceChildren();
   const screen = el("div", "login-screen");
   const card = el("section", "login-card");
-  card.append(mark(), el("h1", "", "Household money"), el("p", "lede", "Reading the sheet..."));
+  card.append(mark(), el("h1", "", "TallyBot"), el("p", "lede", "Reading the sheet..."));
   screen.append(card);
   app.append(screen);
 }
@@ -284,7 +284,7 @@ function renderMessage(text) {
   app.replaceChildren();
   const screen = el("div", "login-screen");
   const card = el("section", "login-card");
-  card.append(mark(), el("h1", "", "Household money"), el("p", "notice", text));
+  card.append(mark(), el("h1", "", "TallyBot"), el("p", "notice", text));
   const retry = el("button", "primary", "Try again");
   retry.type = "button";
   retry.addEventListener("click", async () => {
@@ -300,7 +300,7 @@ function renderLogin() {
   const screen = el("div", "login-screen");
   const card = el("section", "login-card");
   card.append(mark());
-  card.append(el("h1", "", "Household money"));
+  card.append(el("h1", "", "TallyBot"));
   card.append(el("p", "lede", "A private page for the two people who already use the Telegram bot."));
   const notice = el("div", "notice");
   notice.textContent = state.message || "This page is locked until Telegram confirms who you are.";
@@ -2617,7 +2617,7 @@ function pageHead(title, subtitle) {
 function mark() {
   const node = el("div", "mark");
   node.append(el("i"));
-  node.append(document.createTextNode("Household money"));
+  node.append(document.createTextNode("TallyBot"));
   return node;
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drive a local GetRichBot household dashboard with fake sheet rows.
+"""Drive a local TallyBot household dashboard with fake sheet rows.
 
 This never starts python -m getrichbot.bot and never accepts a public URL.
 The sheet is an in-memory stand-in, the same shape the dashboard tests use.
@@ -225,7 +225,7 @@ def cmd_doctor(_args: argparse.Namespace) -> None:
     except Exception as error:
         status, body = 0, str(error).encode()
         problems.append(f"home page did not answer: {error}")
-    if status != 200 or b"Household money" not in body:
+    if status != 200 or b"TallyBot" not in body:
         problems.append("home page is not the household dashboard")
     if b"Sample cafe" in body or b"Sample market" in body:
         problems.append("locked home page already contains sheet rows")
@@ -260,7 +260,7 @@ def cmd_doctor(_args: argparse.Namespace) -> None:
     print(f"port={instance['port']}")
     print("bind=127.0.0.1")
     print("sheets=fake")
-    print("page=Household money")
+    print("page=TallyBot")
     print("dashboard_without_login=401")
     print("bot_username=")
     print("server_network=loopback-only")
@@ -418,8 +418,8 @@ def cmd_browser_open(_args: argparse.Namespace) -> None:
     with _cdp(instance) as cdp:
         cdp.call("Page.enable")
         cdp.call("Page.navigate", {"url": instance["url"] + "/"})
-        text = _wait_for_text(cdp, "Household money", timeout=20)
-    if "Household money" not in text:
+        text = _wait_for_text(cdp, "TallyBot", timeout=20)
+    if "TallyBot" not in text:
         raise SystemExit("The browser opened a page that is not the household dashboard.\n" + text[:500])
     print(f"browser open url={instance['url']}")
 
@@ -1003,7 +1003,7 @@ def _page_ready(url: str) -> bool:
         status, body = _http("GET", url)
     except Exception:
         return False
-    return status == 200 and b"Household money" in body
+    return status == 200 and b"TallyBot" in body
 
 
 def _http(method: str, url: str, body: bytes | None = None) -> tuple[int, bytes]:

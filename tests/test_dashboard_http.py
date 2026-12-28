@@ -258,7 +258,7 @@ class DashboardHttpTests(unittest.TestCase):
         self.assertNotIn(b"Sample cafe", payload)
         self.assertEqual(sheets.calls, [])
         self.assertEqual(page_status, 200)
-        self.assertIn(b"Household money", page)
+        self.assertIn(b"TallyBot", page)
         self.assertNotIn(b"Sample cafe", page)
 
     def test_user_id_alone_does_not_open_the_page(self):

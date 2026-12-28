@@ -1,6 +1,6 @@
-# GetRichBot
+# TallyBot
 
-GetRichBot is a private household money bot for two people. You log spending and income in a shared Telegram chat. When email logging is turned on, the bot can also read a mailbox you choose and save a clear purchase, or money paid into the account. Confirmed rows are written to a Google Sheet you control. That sheet is the record. The bot does not keep a second copy of the numbers.
+TallyBot is a private household money bot for two people. You log spending and income in a shared Telegram chat. When email logging is turned on, the bot can also read a mailbox you choose and save a clear purchase, or money paid into the account. Confirmed rows are written to a Google Sheet you control. That sheet is the record. The bot does not keep a second copy of the numbers.
 
 The same bot shows a private page for those two people. The page has four screens: Transactions, Cards, Month, and Eval. Transactions is every saved row in the month you pick, with a category filter, a search box, and a small mark for whether Telegram accepted the household group note. Cards shows each person's credit cards, and a tap opens that card's purchases under the card. Month shows household income, expenses, and the net, which is income minus expenses. Eval shows whether mail was logged, whether an emailed category was later changed, and whether Telegram accepted the group note.
 

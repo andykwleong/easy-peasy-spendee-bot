@@ -389,6 +389,65 @@ class MonthChartPayloadTests(unittest.TestCase):
         self.assertEqual(with_usage["total_expenses"], "30.00")
 
 
+class MonthSummaryPayloadTests(unittest.TestCase):
+    def test_this_month_and_last_month_keep_their_own_income_spent_and_left_over(self):
+        records = [
+            row("a1", "2026-08-10", "100", "Income - misc", transaction_type="Income"),
+            expense("a2", "40", "Food", "2026-08-11"),
+            row("s1", "2026-09-10", "50", "Income - misc", transaction_type="Income"),
+            expense("s2", "80", "Food", "2026-09-11"),
+        ]
+
+        months = payload(records)["months"]
+        last_month, this_month = months[0], months[1]
+
+        self.assertEqual(last_month["label"], "August 2026")
+        self.assertEqual(
+            (last_month["total_income"], last_month["total_expenses"], last_month["net"]),
+            ("100.00", "40.00", "60.00"),
+        )
+        self.assertEqual(this_month["label"], "September 2026")
+        self.assertEqual(
+            (this_month["total_income"], this_month["total_expenses"], this_month["net"]),
+            ("50.00", "80.00", "-30.00"),
+        )
+        self.assertEqual(this_month["chart"]["spent"], this_month["total_expenses"])
+
+    def test_positive_left_over_matches_income_minus_spent(self):
+        records = [
+            row("s1", "2026-09-10", "90", "Income - misc", transaction_type="Income"),
+            expense("s2", "25.50", "Food", "2026-09-11"),
+        ]
+
+        september = payload(records)["months"][1]
+
+        self.assertEqual(september["total_income"], "90.00")
+        self.assertEqual(september["total_expenses"], "25.50")
+        self.assertEqual(september["net"], "64.50")
+
+    def test_zero_left_over_when_income_equals_spent(self):
+        records = [
+            row("s1", "2026-09-10", "25", "Income - misc", transaction_type="Income"),
+            expense("s2", "25", "Food", "2026-09-11"),
+        ]
+
+        september = payload(records)["months"][1]
+
+        self.assertEqual(
+            (september["total_income"], september["total_expenses"], september["net"]),
+            ("25.00", "25.00", "0.00"),
+        )
+
+    def test_empty_month_totals_are_zero(self):
+        months = payload([])["months"]
+
+        for month in months:
+            self.assertEqual(
+                (month["total_income"], month["total_expenses"], month["net"]),
+                ("0.00", "0.00", "0.00"),
+            )
+
+
 class Settings:
     telegram_chat_id = -100
     bot_state_sheet = "Bot State"

@@ -2225,6 +2225,7 @@ class SpendChartScriptTests(unittest.TestCase):
         self.assertIn('state.spendChart = "this"', bodies["logout"])
         self.assertNotIn("spendChart", bodies["loadDashboard"])
         month = bodies["renderMonth"]
+        self.assertLess(month.index("renderMonthSummary(months)"), month.index("renderSpendChart(months)"))
         self.assertLess(month.index("renderSpendChart(months)"), month.index("From the raw rows"))
         chart = script.split("function renderSpendChart(", 1)[1].split("function monthRows(", 1)[0]
         self.assertNotIn("fetch(", chart)
@@ -2234,6 +2235,36 @@ class SpendChartScriptTests(unittest.TestCase):
         self.assertIn('"This month"', bodies["renderSpendChart"])
         self.assertIn('slice.category + " on the spending chart"', bodies["spendLegend"])
         self.assertIn('toggleMonth(slice.category, "expenses", month)', bodies["spendLegend"])
+
+    def test_month_summary_cards_follow_the_chips_and_use_the_month_totals(self):
+        app, sheets = app_for()
+        status, _, payload = app.handle("GET", "/dashboard.js", {}, b"", secure=False)
+        css_status, _, css_payload = app.handle("GET", "/dashboard.css", {}, b"", secure=False)
+        script = payload.decode()
+        css = css_payload.decode()
+
+        self.assertEqual(status, 200)
+        self.assertEqual(css_status, 200)
+        self.assertEqual(sheets.calls, [])
+        bodies = {
+            name: script.split(f"function {name}(", 1)[1].split("\nfunction ", 1)[0]
+            for name in ("selectedMonth", "renderMonthSummary", "monthSummaryCard", "renderSpendChart", "spendChartChip")
+        }
+        self.assertIn('state.spendChart === "this" ? months[1] : months[0]', bodies["selectedMonth"])
+        self.assertIn("selectedMonth(months)", bodies["renderMonthSummary"])
+        self.assertIn("selectedMonth(months)", bodies["renderSpendChart"])
+        self.assertIn('monthSummaryCard("Income", month && month.total_income, "money in", false)', bodies["renderMonthSummary"])
+        self.assertIn('monthSummaryCard("Spent", month && month.total_expenses, "money out", false)', bodies["renderMonthSummary"])
+        self.assertIn('monthSummaryCard("Left over", month && month.net, "income - spent", true)', bodies["renderMonthSummary"])
+        self.assertIn('raw.startsWith("-") ? "is-negative" : "is-positive"', bodies["monthSummaryCard"])
+        self.assertIn('amount == null || amount === "" ? "0.00"', bodies["monthSummaryCard"])
+        self.assertNotIn("Overspent", bodies["renderMonthSummary"])
+        self.assertNotIn("fetch(", bodies["renderMonthSummary"])
+        self.assertIn("state.spendChart = id", bodies["spendChartChip"])
+        self.assertIn("grid-template-columns: repeat(3, minmax(0, 1fr))", css)
+        self.assertIn("white-space: nowrap", css)
+        self.assertIn(".month-summary-value.is-positive { color: #1b6b45; }", css)
+        self.assertIn(".month-summary-value.is-negative { color: #c44747; }", css)
 
 
 class FixedCategoryOnExpenseTests(unittest.TestCase):

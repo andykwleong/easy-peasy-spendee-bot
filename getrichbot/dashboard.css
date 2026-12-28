@@ -628,6 +628,38 @@ th { color: var(--muted); font-size: 0.82rem; font-weight: 700; }
 .scroll { overflow-x: auto; }
 .panel { margin-bottom: 14px; box-shadow: var(--shadow); }
 .panel h3 { margin-bottom: 8px; }
+.month-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.month-summary-card {
+  margin-bottom: 0;
+  min-width: 0;
+  padding: 10px 8px;
+}
+.month-summary-label {
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 750;
+  letter-spacing: 0.03em;
+}
+.month-summary-value {
+  display: block;
+  margin-top: 4px;
+  font-size: 0.92rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.month-summary-value.is-positive { color: #1b6b45; }
+.month-summary-value.is-negative { color: #c44747; }
+.month-summary-caption {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 0.68rem;
+  line-height: 1.2;
+}
 .spend-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
 .spend-head h3 { margin-bottom: 0; }
 .spend-panel .empty { padding: 12px 0 4px; }

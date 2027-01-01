@@ -23,6 +23,7 @@ from getrichbot.email_mail import REASON_GIRO
 from getrichbot.email_mail import REASON_MARKETING
 from getrichbot.email_mail import REASON_NOT_PURCHASE
 from getrichbot.email_mail import REASON_OWN_ACCOUNT
+from getrichbot.email_mail import REASON_PARKING_HOLD
 from getrichbot.email_mail import REASON_STATEMENT
 from getrichbot.email_mail import REASON_UNKNOWN
 from getrichbot.email_mail import REASON_UNSUCCESSFUL
@@ -397,6 +398,92 @@ class EmailMailTests(unittest.TestCase):
         self.assertEqual(without_amount.action, "skip")
         self.assertEqual(without_amount.reason, REASON_STATEMENT)
         self.assertEqual(without_amount.text, "")
+
+    def test_parking_pending_hold_is_skipped(self):
+        decision = decide(
+            "Transaction Alerts  (Credit Card)",
+            parking_alert("PARKING.SG - PENDING"),
+            config_with(last4="1111"),
+        )
+        self.assertEqual(decision.action, "skip")
+        self.assertEqual(decision.reason, REASON_PARKING_HOLD)
+        self.assertEqual(decision.text, "")
+
+        service, mailbox, state, writer = service_for(config_with(last4="1111"))
+        sent = []
+        service._notify = sent.append
+        service._notifier_bound = True
+        state.set(HISTORY_KEY, "100")
+        mailbox.added = ["hold"]
+        mailbox.messages = {
+            "hold": (
+                "Transaction Alerts  (Credit Card)",
+                parking_alert("PARKING.SG - PENDING"),
+                ("person-a@example.com",),
+            ),
+        }
+        service.process_notification("999")
+        self.assertEqual(writer.rows, [])
+        self.assertEqual(sent, [])
+        self.assertEqual(state.get("gmail_message_id:hold"), "skipped:parking_hold")
+
+    def test_parking_pending_hold_case_and_dash_variants_are_skipped(self):
+        descriptions = (
+            "parking.sg - pending",
+            "PARKING.SG  -  PENDING",
+            "PARKING.SG – PENDING",
+            "PARKING.SG — PENDING",
+            "PARKING.SG-PENDING",
+        )
+        for description in descriptions:
+            with self.subTest(description=description):
+                decision = decide(
+                    "Transaction Alerts  (Credit Card)",
+                    parking_alert(description),
+                    config_with(last4="1111"),
+                )
+                self.assertEqual(decision.action, "skip", description)
+                self.assertEqual(decision.reason, REASON_PARKING_HOLD, description)
+                self.assertEqual(decision.text, "", description)
+
+        citi = decide(
+            "Citi Alerts - Credit Card Transaction",
+            "\n".join(
+                (
+                    "Account number: XXXX-XXXX-XXXX-1111",
+                    "Transaction date: 06/12/26",
+                    "Transaction amount: SGD1.20",
+                    "Transaction details: PARKING.SG - PENDING",
+                )
+            ),
+            config_with(last4="1111"),
+        )
+        self.assertEqual(citi.action, "skip")
+        self.assertEqual(citi.reason, REASON_PARKING_HOLD)
+
+    def test_parking_bill_and_other_merchants_are_still_logged(self):
+        bill = decide(
+            "Transaction Alerts  (Credit Card)",
+            parking_alert("PARKING.SG BILL DD8735"),
+            config_with(last4="1111"),
+        )
+        bus = decide(
+            "Transaction Alerts  (Credit Card)",
+            parking_alert("BUS/MRT"),
+            config_with(last4="1111"),
+        )
+        pending_elsewhere = decide(
+            "Transaction Alerts  (Credit Card)",
+            parking_alert("SAMPLE SHOP") + "\nThis pending amount is not a charge.\n",
+            config_with(last4="1111"),
+        )
+        self.assertEqual(bill.action, "log")
+        self.assertEqual(bill.shop, "PARKING.SG BILL DD8735")
+        self.assertEqual(bill.amount, Decimal("1.20"))
+        self.assertEqual(bus.action, "log")
+        self.assertEqual(bus.shop, "BUS/MRT")
+        self.assertEqual(pending_elsewhere.action, "log")
+        self.assertEqual(pending_elsewhere.shop, "SAMPLE SHOP")
 
     def test_bank_statements_are_skipped_and_not_failed_mail(self):
         ocbc_charge = (
@@ -2219,6 +2306,22 @@ class BankIntakeTests(unittest.TestCase):
         self.assertEqual(state.values["gmail_message_id:giro-mail"], "skipped:giro")
         self.assertNotIn("50.00", state.values["gmail_message_id:giro-mail"])
         self.assertNotIn("1111", state.values["gmail_message_id:giro-mail"])
+
+
+def parking_alert(description: str) -> str:
+    return "\n".join(
+        (
+            "Please note there was a transaction made on your credit card.",
+            "Card Number",
+            "XXXX-XXXX-XXXX-1111",
+            "Transaction Date",
+            "06/DEC/2026",
+            "Transaction Amount",
+            "SGD1.20",
+            "Description",
+            description,
+        )
+    )
 
 
 def bank_addresses(sender: str) -> tuple[str, ...]:

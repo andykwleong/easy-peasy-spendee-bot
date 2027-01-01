@@ -62,6 +62,7 @@ REASON_BILL_DUE = "bill_due"
 REASON_MARKETING = "marketing"
 REASON_NOT_PURCHASE = "not_purchase"
 REASON_NOTICE = "notice"
+REASON_PARKING_HOLD = "parking_hold"
 REASON_UNKNOWN = "unknown_format"
 DECIDE_MAIL_REASONS = (
     REASON_LOGGED,
@@ -210,6 +211,10 @@ _BILL_DUE_RE = re.compile(r"payment due alert|due to be deducted by giro", re.IG
 _CITI_DUE_RE = re.compile(r"credit card\s*/\s*ready credit payment due\b", re.IGNORECASE)
 _CITI_PAYMENT_RE = re.compile(r"credit card\s*/\s*ready credit payment received", re.IGNORECASE)
 _NOT_PURCHASE_RE = re.compile(r"payment controls alerts|monthly spend limit", re.IGNORECASE)
+_PARKING_PENDING_RE = re.compile(
+    r"^parking\.sg\s*[-\u2013\u2014]\s*pending$",
+    re.IGNORECASE,
+)
 _AMEX_STATEMENT_RE = re.compile(r"your latest online statement is now ready to view", re.IGNORECASE)
 _OCBC_STATEMENT_SENDERS = ("documents@ocbc.com", "estatement@ocbc.com")
 _STATEMENT_SUBJECT_RE = re.compile(
@@ -946,7 +951,29 @@ def _skip_decision(
         return _skip(REASON_GIRO)
     if _own_transfer(subject, body, own_accounts):
         return _skip(REASON_OWN_ACCOUNT)
+    if _parking_pending_hold(body):
+        return _skip(REASON_PARKING_HOLD)
     return None
+
+
+def _parking_pending_hold(body: str) -> bool:
+    shop = _parsed_transaction_shop(body)
+    if not shop:
+        return False
+    return _PARKING_PENDING_RE.fullmatch(" ".join(shop.split())) is not None
+
+
+def _parsed_transaction_shop(body: str) -> str:
+    clause = _first_purchase_clause(body) or _shop_before_date(body)
+    if clause is not None:
+        return clause.shop or ""
+    return (
+        _labeled_shop(body)
+        or _shop_after_card(body)
+        or _sentence_transfer_shop(body)
+        or _nets_qr_shop(body)
+        or ""
+    )
 
 
 def _notice_mail(subject: str, addresses: tuple[str, ...]) -> bool:
